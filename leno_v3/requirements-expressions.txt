@@ -1,0 +1,4 @@
+# Optional, heavier face expression classifier. Install in the V3 environment.
+# Use one OpenCV wheel at runtime; DeepFace declares opencv-python too.
+deepface>=0.0.93,<1
+tf-keras>=2.16,<3

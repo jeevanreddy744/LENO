@@ -1,0 +1,293 @@
+"""Optional local microphone and webcam adapters. No raw media is persisted."""
+from __future__ import annotations
+
+import asyncio
+import math
+import time
+from pathlib import Path
+
+from .engine import Observation
+
+
+class Segmenter:
+    """Energy gate + silence endpointing, with a short speech pre-roll.
+
+    PCM blocks should be 30 ms, mono float32. The threshold is configurable;
+    Whisper VAD rejects additional non-speech during transcription.
+    """
+    def __init__(self, threshold=.018, silence_blocks=18, max_blocks=400):
+        from collections import deque
+        self.threshold = threshold
+        self.silence_blocks = silence_blocks
+        self.max_blocks = max_blocks
+        self.pre = deque(maxlen=8)
+        self.parts = []
+        self.voiced = 0
+        self.quiet = 0
+        self.streak = 0
+
+    def reset(self):
+        self.pre.clear()
+        self.parts.clear()
+        self.voiced = self.quiet = self.streak = 0
+
+    def feed(self, block):
+        import numpy as np
+        loud = bool(np.sqrt(np.mean(np.square(block))) >= self.threshold)
+        if not self.parts:
+            self.pre.append(block)
+            self.streak = self.streak + 1 if loud else 0
+            if self.streak >= 3:
+                self.parts = list(self.pre)
+                self.voiced = self.streak
+            return None
+        self.parts.append(block)
+        self.voiced += int(loud)
+        self.quiet = 0 if loud else self.quiet + 1
+        if self.quiet >= self.silence_blocks or len(self.parts) >= self.max_blocks:
+            utterance = np.concatenate(self.parts) if self.voiced >= 4 else None
+            self.reset()
+            return utterance
+        return None
+
+
+async def microphone(engine, threshold=.018, headphones=False, device=None,
+                     model="small.en"):
+    import sounddevice as sd
+    from faster_whisper import WhisperModel
+    import numpy as np
+
+    loop = asyncio.get_running_loop()
+    whisper = await asyncio.to_thread(
+        WhisperModel, model, device="cpu", compute_type="int8")
+    blocks = asyncio.Queue(maxsize=80)
+    utterances = asyncio.Queue(maxsize=2)
+    segmenter = Segmenter(threshold)
+
+    def accept(block):
+        if blocks.full():
+            blocks.get_nowait()
+        blocks.put_nowait(block)
+
+    def callback(indata, frames, time_info, status):
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(accept, indata[:, 0].copy())
+
+    def decode(sound):
+        segments, _ = whisper.transcribe(
+            sound.astype(np.float32), language="en", beam_size=3,
+            vad_filter=True, condition_on_previous_text=False)
+        return " ".join(segment.text.strip() for segment in segments).strip()
+
+    decoding = False
+
+    async def transcribe():
+        nonlocal decoding
+        while True:
+            sound, started_turn = await utterances.get()
+            decoding = True
+            engine.input_busy = True
+            try:
+                text = await asyncio.to_thread(decode, sound)
+                if text and (headphones or started_turn == engine.turn):
+                    # A confirmed utterance interrupts an active answer.
+                    engine.event("transcript", text=text)
+                    if text.lower().strip(" .!?") in {"stop", "stop speaking", "wait"}:
+                        await engine.interrupt()
+                    else:
+                        await engine.submit(text)
+            except Exception as exc:
+                engine.event("error", message="Microphone transcription: " + str(exc)[:200])
+            finally:
+                decoding = False
+                engine.input_busy = bool(segmenter.parts) or not utterances.empty()
+
+    worker = asyncio.create_task(transcribe())
+    tail_until = 0.0
+    try:
+        with sd.InputStream(samplerate=16000, channels=1, dtype="float32",
+                            blocksize=480, device=device, callback=callback):
+            engine.event("microphone_ready", headphones=headphones)
+            while True:
+                block = await blocks.get()
+                if not headphones:
+                    if engine.speaking:
+                        tail_until = time.monotonic() + .35
+                    if engine.speaking or time.monotonic() < tail_until:
+                        segmenter.reset()
+                        engine.input_busy = decoding or not utterances.empty()
+                        continue
+                sound = segmenter.feed(block)
+                engine.input_busy = decoding or bool(segmenter.parts) or not utterances.empty() or sound is not None
+                if sound is not None:
+                    if utterances.full():
+                        utterances.get_nowait()
+                    utterances.put_nowait((sound, engine.turn))
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+def normalize_face(cv2, gray_face):
+    # Match V3 enrollment and inference exactly.
+    return cv2.resize(cv2.equalizeHist(gray_face), (200, 200))
+
+
+class Camera:
+    def __init__(self, index=0, model_path: Path | None = None,
+                 expressions=False, threshold=50):
+        import cv2
+        self.cv2 = cv2
+        self.cap = cv2.VideoCapture(index)
+        if not self.cap.isOpened():
+            self.cap.release()
+            raise RuntimeError("Could not open camera")
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        self.detector = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        if self.detector.empty():
+            self.cap.release()
+            raise RuntimeError("Could not load face detector")
+        self.recognizer = None
+        self.threshold = threshold
+        if model_path:
+            try:
+                self.recognizer = cv2.face.LBPHFaceRecognizer_create()
+                self.recognizer.read(str(model_path))
+            except Exception:
+                self.cap.release()
+                raise
+        self.expressions = expressions
+        self.deepface = None
+        self.last_expression = "unknown"
+        self.last_expression_at = 0.0
+        self.track = 0
+        self.last_box = None
+        self.last_role = None
+
+    def sample(self):
+        cv2 = self.cv2
+        ok, frame = self.cap.read()
+        if not ok:
+            self.last_box = None
+            return None
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        faces = self.detector.detectMultiScale(
+            gray, scaleFactor=1.1, minNeighbors=5, minSize=(80, 80))
+        # Avoid assigning speech/identity to one arbitrary face in a group.
+        if len(faces) != 1:
+            self.last_box = None
+            return None
+        x, y, w, h = map(int, faces[0])
+        crop = gray[y:y+h, x:x+w]
+        role = "guest"
+        if self.recognizer is not None:
+            label, distance = self.recognizer.predict(normalize_face(cv2, crop))
+            if label == 1 and distance < self.threshold:
+                role = "owner"
+        center = (x + w/2, y + h/2)
+        if (self.last_box is None or role != self.last_role or
+                math.dist(center, self.last_box) > max(w, h) * .65):
+            self.track += 1
+            self.last_expression = "unknown"
+            self.last_expression_at = 0
+        self.last_box = center
+        self.last_role = role
+        if self.expressions and time.monotonic() - self.last_expression_at > 2:
+            try:
+                if self.deepface is None:
+                    from deepface import DeepFace
+                    self.deepface = DeepFace
+                result = self.deepface.analyze(
+                    frame[y:y+h, x:x+w], actions=["emotion"],
+                    detector_backend="skip", enforce_detection=False,
+                    silent=True)
+                result = result[0] if isinstance(result, list) else result
+                label = result.get("dominant_emotion", "unknown")
+                confidence = result.get("emotion", {}).get(label, 0)
+                if confidence >= 60:
+                    self.last_expression = {"surprise": "surprised"}.get(label, label)
+                else:
+                    self.last_expression = "unknown"
+            except Exception:
+                self.last_expression = "unknown"
+            self.last_expression_at = time.monotonic()
+        return Observation(str(self.track), role, self.last_expression)
+
+    def close(self):
+        self.cap.release()
+
+
+async def webcam(engine, index, model_path, expressions, threshold):
+    camera = Camera(index, model_path, expressions, threshold)
+    candidate = None
+    count = 0
+    missing = 0
+    accepted = None
+    try:
+        while True:
+            # Work off the conversation event loop. Shield to make sure the
+            # driver's read is done before the camera is released.
+            sample = asyncio.create_task(asyncio.to_thread(camera.sample))
+            try:
+                observation = await asyncio.shield(sample)
+            except asyncio.CancelledError:
+                await asyncio.gather(sample, return_exceptions=True)
+                raise
+            if observation is None:
+                missing += 1
+                count = 0
+                candidate = None
+                if missing >= 3 and accepted is not None:
+                    accepted = None
+                    await engine.observe(None)
+            else:
+                missing = 0
+                key = (observation.track, observation.role)
+                count = count + 1 if key == candidate else 1
+                candidate = key
+                if count >= 3:
+                    accepted = key
+                    await engine.observe(observation)
+            await asyncio.sleep(.12)
+    finally:
+        camera.close()
+
+
+def enroll(path: Path, index=0, samples=60):
+    """Create a local LBPH template, no photographs saved."""
+    import cv2
+    import numpy as np
+    camera = Camera(index)
+    faces = []
+    last = 0.0
+    try:
+        while len(faces) < samples:
+            ok, frame = camera.cap.read()
+            if not ok:
+                raise RuntimeError("Camera capture failed")
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            boxes = camera.detector.detectMultiScale(
+                gray, scaleFactor=1.1, minNeighbors=5, minSize=(80, 80))
+            if len(boxes) == 1:
+                x, y, w, h = boxes[0]
+                if time.monotonic() - last >= .25:
+                    faces.append(normalize_face(cv2, gray[y:y+h, x:x+w]))
+                    last = time.monotonic()
+                cv2.rectangle(frame, (x,y), (x+w,y+h), (0,200,0), 2)
+            cv2.putText(frame, f"Samples {len(faces)}/{samples}; Q cancels",
+                        (10,30), cv2.FONT_HERSHEY_SIMPLEX, .6, (0,255,0), 2)
+            cv2.imshow("LENO local owner enrollment", frame)
+            if cv2.waitKey(1) & 255 == ord("q"):
+                return False
+        recognizer = cv2.face.LBPHFaceRecognizer_create()
+        recognizer.train(faces, np.ones(len(faces), dtype=np.int32))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.stem + ".tmp.yml")
+        recognizer.write(str(temporary))
+        temporary.replace(path)
+        return True
+    finally:
+        camera.close()
+        cv2.destroyAllWindows()
