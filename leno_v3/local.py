@@ -84,13 +84,15 @@ class LocalSpeaker:
     def __init__(self):
         self.process = None
         if os.name == "nt":
-            # Input is read from stdin, not interpolated into a PowerShell script.
+            # Pass speech as data, never as PowerShell source. This works
+            # without a console or a redirected console input encoding.
             self.command = [
                 "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; "
+                "$ErrorActionPreference='Stop'; "
                 "Add-Type -AssemblyName System.Speech; "
                 "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                "try {$s.Speak([Console]::In.ReadToEnd())} finally {$s.Dispose()}"]
+                "try { $s.SetOutputToDefaultAudioDevice(); $s.Volume=100; "
+                "$s.Speak($env:LENO_SPEECH_TEXT) } finally { $s.Dispose() }"]
         else:
             binary = shutil.which("espeak-ng") or shutil.which("espeak")
             if not binary:
@@ -98,16 +100,21 @@ class LocalSpeaker:
             self.command = [binary, "--stdin"]
 
     async def speak(self, text):
-        kwargs = {"creationflags": 0x08000000} if os.name == "nt" else {}
+        windows = os.name == "nt"
+        kwargs = {}
+        if windows:
+            kwargs.update(creationflags=0x08000000,
+                          env=dict(os.environ, LENO_SPEECH_TEXT=text.replace(chr(0), "")))
         process = await asyncio.create_subprocess_exec(
-            *self.command, stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            *self.command, stdin=asyncio.subprocess.DEVNULL if windows else asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
             **kwargs)
         self.process = process
         try:
-            await process.communicate(text.encode("utf-8"))
+            _, err = await process.communicate(None if windows else text.encode("utf-8"))
             if process.returncode:
-                raise RuntimeError("Speech output failed")
+                detail = err.decode(errors="replace").strip()[:220]
+                raise RuntimeError(f"Speech output failed ({process.returncode}): {detail}")
         finally:
             if process.returncode is None:
                 await self.stop()

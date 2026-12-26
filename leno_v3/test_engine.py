@@ -47,7 +47,29 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         await self.engine.close()
 
     def context(self):
-        return json.loads(self.model.messages[-1][-1]["content"])["context_data"]
+        return json.loads(self.model.messages[-1][0]["content"].split("\nBackground data: ", 1)[1])
+
+    async def test_plain_user_turn_without_camera(self):
+        await self.engine.submit("Hi, Leno!")
+        await self.engine.wait_idle()
+        messages = self.model.messages[-1]
+        self.assertEqual(messages[-1], {"role": "user", "content": "Hi, Leno!"})
+        self.assertIn("No visual input", messages[0]["content"])
+
+    async def test_windows_voice_arguments(self):
+        from unittest.mock import AsyncMock, patch
+        from .local import LocalSpeaker
+        process = AsyncMock()
+        process.returncode = 0
+        process.communicate.return_value = (None, b"")
+        text = "It's fine, $x! తెలుగు"
+        with patch("asyncio.create_subprocess_exec", return_value=process) as launch, \
+                patch("os.name", "nt"):
+            await LocalSpeaker().speak(text)
+        self.assertEqual(launch.call_args.kwargs["env"]["LENO_SPEECH_TEXT"], text)
+        self.assertNotIn(text, launch.call_args.args[-1])
+        self.assertIn("SetOutputToDefaultAudioDevice", launch.call_args.args[-1])
+        process.communicate.assert_awaited_once_with(None)
 
     async def test_followup_history(self):
         await self.engine.submit("Explain a triangle")

@@ -75,7 +75,7 @@ async def microphone(engine, threshold=.018, headphones=False, device=None,
 
     def decode(sound):
         segments, _ = whisper.transcribe(
-            sound.astype(np.float32), language="en", beam_size=3,
+            sound.astype(np.float32), language="en", beam_size=1,
             vad_filter=True, condition_on_previous_text=False)
         return " ".join(segment.text.strip() for segment in segments).strip()
 
