@@ -157,17 +157,19 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.engine.speaking)
         self.assertTrue(any(e["type"] == "speech_end" for e in self.events))
 
-    async def test_tool_result_is_context(self):
+    async def test_calculation_skips_generation(self):
         self.engine.tool = Tools()
         await self.engine.submit("What is 47 multiplied by 24?")
         await self.engine.wait_idle()
-        self.assertIn("1128", self.context()["tool_result"])
+        self.assertEqual(self.events[-3]["text"], "1128")
+        self.assertFalse(self.model.messages)
 
     async def test_no_external_action(self):
         self.engine.tool = Tools()
         await self.engine.submit("Send hi to Dad")
         await self.engine.wait_idle()
-        self.assertIn("nothing was executed", self.context()["tool_result"])
+        self.assertIn("nothing was executed", self.events[-3]["text"])
+        self.assertFalse(self.model.messages)
 
     async def test_explicit_memory(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -211,3 +211,40 @@ the entire reply. Without this option the original one-ack protocol remains.
 Optional observation field `position` is left, center, right or unknown. Listen
 for `attention` and `latency` events. Camera coordinates are relative to
 the image. Only the robot host may map cues to physical movement.
+
+### Fast voice and robot setup
+
+Add `--fast` to voice mode for a 360 ms end-of-speech pause instead of
+540 ms and one decoding beam instead of three. It can cut off longer pauses
+and mishear names. Omit it if accurate speech capture matters more.
+The setting does not change the language model or bypass voice activity detection.
+
+A robot with a local USB camera and its own speech hardware can run
+`python -m leno_v3 --robot-json --camera 0 --stream-speech --proactive`.
+Supply transcripts over stdin and acknowledge playback for each part. When
+a local camera owns tracking, host observation events are rejected. To
+supply your own face or expression hints, omit the local camera. Use
+`{"type":"interrupt","turn":3}` to cancel only turn 3. An interrupt without
+a turn stops the active reply. On speech_stop, stop audio and drop queued
+parts for that turn. Ignore stale acknowledgements.
+
+### Local commands
+
+| Say | Effect |
+| --- | --- |
+| What is 47 times 24? | Returns 1128 without generating text |
+| What time is it? | Uses the computer's clock |
+| Repeat that | Replays the last completed conversational reply |
+| Set a timer for five minutes | Starts a numbered timer |
+| Remind me in 10 minutes to check the oven | Announces a reminder when idle |
+| List timers | Reads remaining times |
+| Cancel timer 1 | Removes that entry |
+| Cancel all timers | Clears timers and reminders |
+
+The program still checks Ollama at startup. These commands bypass generation
+and web search. Up to ten entries can run for one second to 24 hours. Use
+digits or number words from one to twenty. Reminder details stay out of
+chat history but can appear in console transcripts and be heard nearby.
+Reset, loss of an established visitor, visitor changes and shutdown clear
+the timers. Alerts can be delayed or interrupted. Use a dedicated alarm
+for anything critical.

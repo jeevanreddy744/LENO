@@ -67,17 +67,17 @@ def mic_available(engine, headphones, recorded_turn):
     return headphones or (engine.state == "idle" and recorded_turn == engine.turn)
 
 
-def decode_speech(whisper, sound):
+def decode_speech(whisper, sound, fast=False):
     import numpy as np
     segments, _ = whisper.transcribe(
-        sound.astype(np.float32), language="en", beam_size=3, temperature=0.0,
+        sound.astype(np.float32), language="en", beam_size=1 if fast else 3, temperature=0.0,
         vad_filter=True, condition_on_previous_text=False)
     return " ".join(segment.text.strip() for segment in segments
                     if segment.avg_logprob >= -1.0 and segment.no_speech_prob < .65).strip()
 
 
 async def microphone(engine, threshold=.018, headphones=False, device=None,
-                     model="small.en", push_to_talk=False):
+                     model="small.en", push_to_talk=False, fast=False):
     import sounddevice as sd
     from faster_whisper import WhisperModel
     import numpy as np
@@ -87,7 +87,7 @@ async def microphone(engine, threshold=.018, headphones=False, device=None,
         WhisperModel, model, device="cpu", compute_type="int8")
     blocks = asyncio.Queue(maxsize=80)
     utterances = asyncio.Queue(maxsize=2)
-    segmenter = Segmenter(threshold)
+    segmenter = Segmenter(threshold, silence_blocks=12 if fast else 18)
 
     def accept(block):
         if blocks.full():
@@ -99,19 +99,19 @@ async def microphone(engine, threshold=.018, headphones=False, device=None,
             loop.call_soon_threadsafe(accept, indata[:, 0].copy())
 
     if push_to_talk:
-        return await manual_microphone(engine, whisper, sd, device)
+        return await manual_microphone(engine, whisper, sd, device, fast)
 
     decoding = False
 
     async def transcribe():
         nonlocal decoding
         while True:
-            sound, started_turn = await utterances.get()
+            sound, started_turn, session = await utterances.get()
             decoding = True
             engine.input_busy = True
             try:
-                text = await asyncio.to_thread(decode_speech, whisper, sound)
-                if text and mic_available(engine, headphones, started_turn):
+                text = await asyncio.to_thread(decode_speech, whisper, sound, fast)
+                if text and session == engine.session_id and mic_available(engine, headphones, started_turn):
                     # A confirmed utterance interrupts an active answer.
                     engine.event("transcript", text=text)
                     if text.lower().strip(" .!?") in {"stop", "stop speaking", "wait"}:
@@ -139,18 +139,23 @@ async def microphone(engine, threshold=.018, headphones=False, device=None,
                         segmenter.reset()
                         engine.input_busy = decoding or not utterances.empty()
                         continue
+                if not segmenter.parts:
+                    recording_session = engine.session_id
+                if recording_session != engine.session_id:
+                    segmenter.reset()
+                    continue
                 sound = segmenter.feed(block)
                 engine.input_busy = decoding or bool(segmenter.parts) or not utterances.empty() or sound is not None
                 if sound is not None:
                     if utterances.full():
                         utterances.get_nowait()
-                    utterances.put_nowait((sound, engine.turn))
+                    utterances.put_nowait((sound, engine.turn, recording_session))
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
 
 
-async def manual_microphone(engine, whisper, sd, device):
+async def manual_microphone(engine, whisper, sd, device, fast=False):
     """Open the stream only during a user-initiated recording."""
     import numpy as np
     while True:
@@ -167,7 +172,7 @@ async def manual_microphone(engine, whisper, sd, device):
             def collect(indata, frames, timing, status):
                 if len(blocks) < 500:
                     blocks.append(indata[:, 0].copy())
-            turn = engine.turn
+            turn, session = engine.turn, engine.session_id
             with sd.InputStream(samplerate=16000, channels=1, dtype="float32",
                                 blocksize=480, device=device, callback=collect):
                 try:
@@ -176,8 +181,8 @@ async def manual_microphone(engine, whisper, sd, device):
                     return
             if not blocks:
                 continue
-            text = await asyncio.to_thread(decode_speech, whisper, np.concatenate(blocks))
-            if not text or not mic_available(engine, False, turn):
+            text = await asyncio.to_thread(decode_speech, whisper, np.concatenate(blocks), fast)
+            if not text or session != engine.session_id or not mic_available(engine, False, turn):
                 print("No clear speech captured. Try again.", flush=True)
                 continue
             engine.event("transcript", text=text)
@@ -224,6 +229,7 @@ class Camera:
         self.track = 0
         self.last_box = None
         self.last_role = None
+        self.misses = 0
         self.frame_enabled = False
         self.jpeg = None
         self.captured = 0.0
@@ -249,8 +255,11 @@ class Camera:
             if encoded:
                 self.jpeg = buf.tobytes()
         if len(faces) != 1:
-            self.last_box = None
+            self.misses += 1
+            if self.ambiguous or self.misses >= 3:
+                self.last_box = None
             return None
+        self.misses = 0
         x, y, w, h = map(int, faces[0])
         crop = gray[y:y+h, x:x+w]
         role = "guest"
@@ -310,15 +319,15 @@ async def webcam(engine, index, model_path, expressions, threshold):
             except asyncio.CancelledError:
                 await asyncio.gather(sample, return_exceptions=True)
                 raise
-            if engine.frame is not None:
-                engine.frame.update(camera.jpeg, camera.captured)
-                camera.jpeg = None
             if camera.expression_error:
                 engine.event("error", message="Expression model unavailable. Continuing with presence only.")
                 camera.expression_error = False
             if time.monotonic() - camera.captured > 1.5:
                 observation = None
             await stable.feed(engine, observation, camera.ambiguous)
+            if engine.frame is not None:
+                engine.frame.update(camera.jpeg, camera.captured)
+                camera.jpeg = None
             await asyncio.sleep(.12)
     finally:
         camera.close()

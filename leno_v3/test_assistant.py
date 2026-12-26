@@ -1,0 +1,123 @@
+"""Regression tests for local skills, camera handoff and robot command races."""
+import asyncio
+import io
+import unittest
+from unittest.mock import Mock, patch
+
+from .__main__ import RobotSpeaker, robot_protocol
+from .engine import Engine, Observation
+from .local import Tools
+from .sensors import Camera, decode_speech
+from .test_engine import FakeModel
+
+
+class AssistantTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.now = 1
+        self.events = []
+        self.model = FakeModel()
+        self.engine = Engine(self.model, emit=self.events.append, clock=lambda: self.now,
+                             vision_model="local", tool=Tools())
+        self.addAsyncCleanup(self.engine.close)
+
+    async def ask(self, text):
+        self.events.clear()
+        await self.engine.submit(text)
+        await self.engine.wait_idle()
+        return next(e["text"] for e in self.events if e["type"] == "speech")
+
+    async def test_reminder_waits_for_idle(self):
+        await self.ask("Please remind me in two minutes to check the oven.")
+        self.assertFalse(self.engine.history)
+        self.assertFalse(self.model.messages)
+        self.now += 120
+        self.engine.input_busy = True
+        await self.engine.tick()
+        self.assertEqual(self.engine.turn, 1)
+        self.engine.input_busy = False
+        for _ in range(3):
+            await self.engine.tick()
+            await self.engine.wait_idle()
+        self.assertEqual(self.engine.turn, 2)
+        self.assertIn("check the oven", self.events[-3]["text"])
+
+    async def test_cancel(self):
+        await self.ask("Leno, remind me to call Mom in 5 minutes")
+        self.assertIn("300 seconds", await self.ask("list timers"))
+        self.assertEqual(await self.ask("cancel timer 1"), "Cancelled.")
+        self.assertEqual(await self.ask("list timers"), "No active timers.")
+
+    async def test_bounds(self):
+        for duration in ["25 hours", "0 seconds", "tomorrow"]:
+            self.assertIn("Nothing scheduled", await self.ask("set a timer for " + duration))
+        self.assertFalse(self.engine.timers.entries)
+
+    async def test_handoff(self):
+        await self.engine.observe(Observation("first"))
+        self.engine.frame.update(b"first", self.now)
+        await self.ask("Start a timer for 10 seconds")
+        await self.engine.observe(Observation("second"))
+        self.assertFalse(self.engine.timers.entries)
+        self.assertIsNone(self.engine.frame.image())
+        self.assertIn("fresh camera", await self.ask("What am I holding?"))
+
+    async def test_reset(self):
+        self.engine.frame.update(b"image", self.now)
+        await self.engine.reset()
+        self.assertIsNone(self.engine.frame.image())
+
+    async def test_repeat_and_time(self):
+        self.assertRegex(await self.ask("What time is it?"), r"\d\d:\d\d [AP]M")
+        self.assertEqual(await self.ask("repeat that"), self.engine.history[-1]["content"])
+        self.assertFalse(self.model.messages)
+
+    async def test_delayed_interrupt(self):
+        self.engine.speaker = RobotSpeaker()
+        await self.engine.submit("What is 4 plus 2?")
+        await asyncio.sleep(0)
+        lines = '{"type":"interrupt","turn":0}\n{"type":"shutdown"}\n'
+        with patch("sys.stdin", io.StringIO(lines)):
+            await robot_protocol(self.engine, self.engine.speaker)
+        self.assertTrue(self.engine.speaking)
+        await self.engine.interrupt()
+        self.assertEqual(self.events[-2]["type"], "speech_stop")
+        self.assertEqual(self.events[-1]["state"], "idle")
+
+    async def test_single_observation_source(self):
+        lines = '{"type":"observe","track":"fake","role":"owner"}\n{"type":"shutdown"}\n'
+        with patch("sys.stdin", io.StringIO(lines)):
+            await robot_protocol(self.engine, RobotSpeaker(), camera=True)
+        self.assertIsNone(self.engine.observation)
+        self.assertEqual(self.events[-1]["type"], "error")
+
+    def test_camera_gap(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy unavailable")
+        camera = Camera.__new__(Camera)
+        camera.cv2 = Mock()
+        camera.cv2.cvtColor.return_value = np.zeros((320, 640))
+        camera.cap = Mock()
+        camera.cap.read.return_value = True, None
+        camera.frame_enabled = camera.expressions = False
+        camera.recognizer = camera.last_box = None
+        camera.track = 0
+        camera.detector = Mock()
+        face = [(50, 60, 100, 100)]
+        camera.detector.detectMultiScale.side_effect = [face, [], face, [], [], [], face]
+        samples = [camera.sample() for _ in range(7)]
+        self.assertEqual(samples[0], samples[2])
+        self.assertNotEqual(samples[0].track, samples[6].track)
+        self.assertEqual(samples[0].position, "left")
+
+    def test_fast_decoder(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy unavailable")
+        model = Mock()
+        model.transcribe.return_value = [], None
+        decode_speech(model, np.zeros(16000), fast=True)
+        self.assertEqual(model.transcribe.call_args.kwargs["beam_size"], 1)
+        self.assertTrue(model.transcribe.call_args.kwargs["vad_filter"])

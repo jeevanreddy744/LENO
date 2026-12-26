@@ -38,7 +38,7 @@ class RobotSpeaker:
             self.pending.cancel()
 
 
-async def robot_protocol(engine, speaker):
+async def robot_protocol(engine, speaker, camera=False):
     """Trusted local parent process only. One JSON request per line."""
     while True:
         line = await asyncio.to_thread(sys.stdin.readline, 16385)
@@ -56,6 +56,8 @@ async def robot_protocol(engine, speaker):
             if kind == "utterance":
                 await engine.submit(event["text"])
             elif kind == "observe":
+                if camera:
+                    raise ValueError("Local camera is the active observation source")
                 if type(event.get("present", True)) is not bool:
                     raise ValueError("Expected boolean presence")
                 await engine.observe(Observation(
@@ -63,7 +65,11 @@ async def robot_protocol(engine, speaker):
                     event.get("expression", "unknown"), event.get("position", "unknown")) if event.get("present", True)
                     else None)
             elif kind == "interrupt":
-                await engine.interrupt()
+                turn = event.get("turn", engine.turn)
+                if type(turn) is not int:
+                    raise ValueError("Expected integer turn")
+                if turn == engine.turn:
+                    await engine.interrupt()
             elif kind == "speech_done":
                 if type(event.get("turn")) is int and event["turn"] == engine.turn:
                     speaker.done(event.get("part"))
@@ -109,6 +115,7 @@ def parse_args():
     mode.add_argument("--enroll", action="store_true")
     parser.add_argument("--vision-model", help="Installed local Ollama vision model for explicit scene questions")
     parser.add_argument("--stream-speech", action="store_true", help="Robot acknowledges speech by turn and part")
+    parser.add_argument("--fast", action="store_true", help="Shorter microphone pauses and single-beam decoding")
     parser.add_argument("--timings", action="store_true", help="Print accepted text to first speech event latency")
     parser.add_argument("--model", default="llama3.2:3b")
     parser.add_argument("--whisper", default="small.en")
@@ -137,8 +144,8 @@ def parse_args():
         parser.error("--profile is only supported in private text sessions")
     if args.expressions and args.camera is None:
         parser.error("--expressions needs --camera")
-    if args.robot_json and (args.camera is not None or args.headphones):
-        parser.error("Robot JSON mode uses observations supplied by the robot adapter")
+    if args.robot_json and (args.expressions or args.headphones):
+        parser.error("Send expression hints through robot observations. Headphones require voice mode.")
     if not 0 < args.threshold <= 1 or not 0 < args.boss_threshold <= 100:
         parser.error("Invalid sensor threshold")
     return args
@@ -186,11 +193,11 @@ async def run(args):
                   else "Live search off. Use --web for online information.", flush=True)
         engine.event("ready", version="3.2-dev", stream=args.stream_speech)
         if args.robot_json:
-            session = asyncio.create_task(robot_protocol(engine, speaker))
+            session = asyncio.create_task(robot_protocol(engine, speaker, args.camera is not None))
         elif args.voice:
             from .sensors import microphone
             session = asyncio.create_task(microphone(
-                engine, args.threshold, args.headphones, args.mic, args.whisper, args.push_to_talk))
+                engine, args.threshold, args.headphones, args.mic, args.whisper, args.push_to_talk, args.fast))
         else:
             session = asyncio.create_task(text_session(engine))
         tasks.append(session)
