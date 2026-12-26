@@ -179,3 +179,35 @@ physical robot movement still require device-level testing. This is not a
 production-certified robotics system. Sign-language understanding, speaker
 identification, full-duplex echo cancellation, ROS-specific integration and
 automated external actions remain future work.
+
+## V3.2 voice and camera
+
+From the repository root in the installed environment:
+
+```powershell
+.\.venv-v3\Scripts\python.exe -m leno_v3 --voice --web --camera 0 --proactive --timings
+```
+
+The camera reports stable presence and frame-relative left/center/right attention.
+Use the owner and expression options above for those features. Allow camera
+access only with consent. A group clears the selected visitor. By default,
+no image goes to the language model. To ask about objects, add
+`--vision-model MODEL_TAG` with an installed offline, image-capable Ollama
+model and a trusted local server. A direct visual question sends one recent
+JPEG to localhost. Verify model provenance and disable cloud forwarding.
+The latest JPEG is replaced in memory. Scene descriptions may remain in
+conversation history. Avoid showing documents, faces or private screens.
+The program cannot guarantee accurate recognition or real-world safety.
+
+Voice starts ordinary answers at a sentence boundary while generation continues.
+Search summaries complete first to allow fallback checks. Timings measure
+accepted text to first playback request, excluding ASR and speaker startup.
+A background warm-up asks Ollama to retain the model for ten minutes.
+
+Robot hosts may pass `--stream-speech` with `--robot-json`. Acknowledge
+each speech part with both its turn and part, for example
+`{"type":"speech_done","turn":1,"part":1}`. Wait for `speech_end` for
+the entire reply. Without this option the original one-ack protocol remains.
+Optional observation field `position` is left, center, right or unknown. Listen
+for `attention` and `latency` events. Camera coordinates are relative to
+the image. Only the robot host may map cues to physical movement.

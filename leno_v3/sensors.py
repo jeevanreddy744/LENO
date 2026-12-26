@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from .engine import Observation
+from .perception import Stability
 
 
 class Segmenter:
@@ -223,10 +224,18 @@ class Camera:
         self.track = 0
         self.last_box = None
         self.last_role = None
+        self.frame_enabled = False
+        self.jpeg = None
+        self.captured = 0.0
+        self.ambiguous = False
+        self.expression_error = False
 
     def sample(self):
         cv2 = self.cv2
         ok, frame = self.cap.read()
+        self.captured = time.monotonic()
+        self.jpeg = None
+        self.ambiguous = False
         if not ok:
             self.last_box = None
             return None
@@ -234,6 +243,11 @@ class Camera:
         faces = self.detector.detectMultiScale(
             gray, scaleFactor=1.1, minNeighbors=5, minSize=(80, 80))
         # Avoid assigning speech/identity to one arbitrary face in a group.
+        self.ambiguous = len(faces) > 1
+        if self.frame_enabled and not self.ambiguous:
+            encoded, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 78])
+            if encoded:
+                self.jpeg = buf.tobytes()
         if len(faces) != 1:
             self.last_box = None
             return None
@@ -269,9 +283,13 @@ class Camera:
                 else:
                     self.last_expression = "unknown"
             except Exception:
+                self.expression_error = True
+                self.expressions = False
                 self.last_expression = "unknown"
             self.last_expression_at = time.monotonic()
-        return Observation(str(self.track), role, self.last_expression)
+        position = center[0] / gray.shape[1]
+        side = "left" if position < .35 else "right" if position > .65 else "center"
+        return Observation(str(self.track), role, self.last_expression, side)
 
     def close(self):
         self.cap.release()
@@ -279,10 +297,9 @@ class Camera:
 
 async def webcam(engine, index, model_path, expressions, threshold):
     camera = Camera(index, model_path, expressions, threshold)
-    candidate = None
-    count = 0
-    missing = 0
-    accepted = None
+    stable = Stability()
+    camera.frame_enabled = engine.frame is not None
+    engine.event("camera_ready", scenes=camera.frame_enabled, expressions=expressions)
     try:
         while True:
             # Work off the conversation event loop. Shield to make sure the
@@ -293,24 +310,20 @@ async def webcam(engine, index, model_path, expressions, threshold):
             except asyncio.CancelledError:
                 await asyncio.gather(sample, return_exceptions=True)
                 raise
-            if observation is None:
-                missing += 1
-                count = 0
-                candidate = None
-                if missing >= 3 and accepted is not None:
-                    accepted = None
-                    await engine.observe(None)
-            else:
-                missing = 0
-                key = (observation.track, observation.role)
-                count = count + 1 if key == candidate else 1
-                candidate = key
-                if count >= 3:
-                    accepted = key
-                    await engine.observe(observation)
+            if engine.frame is not None:
+                engine.frame.update(camera.jpeg, camera.captured)
+                camera.jpeg = None
+            if camera.expression_error:
+                engine.event("error", message="Expression model unavailable. Continuing with presence only.")
+                camera.expression_error = False
+            if time.monotonic() - camera.captured > 1.5:
+                observation = None
+            await stable.feed(engine, observation, camera.ambiguous)
             await asyncio.sleep(.12)
     finally:
         camera.close()
+        if engine.frame is not None:
+            engine.frame.clear()
 
 
 def enroll(path: Path, index=0, samples=60):

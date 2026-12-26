@@ -48,14 +48,18 @@ class OllamaModel:
             else:
                 raise RuntimeError("Ollama did not start. Run ollama serve.")
         names = {item.get("name") for item in response.json().get("models", [])}
+        self.installed = names
         if self.model not in names and self.model + ":latest" not in names:
             raise RuntimeError("Model is not installed. Run: ollama pull " + self.model)
 
     async def answer(self, messages):
+        return "".join([token async for token in self.tokens(messages)])
+
+    async def tokens(self, messages, *, model=None):
         # Cancellation of the coroutine also closes the local streaming request.
-        parts = []
+        complete = False
         async with self.client.stream("POST", "/api/chat", json={
-            "model": self.model, "messages": messages, "stream": True,
+            "model": model or self.model, "messages": messages, "stream": True, "keep_alive": "10m",
             "options": {"temperature": .75, "num_predict": 240, "num_ctx": 4096},
         }) as response:
             response.raise_for_status()
@@ -65,8 +69,23 @@ class OllamaModel:
                 event = json.loads(line)
                 if event.get("error"):
                     raise RuntimeError(str(event["error"]))
-                parts.append(event.get("message", {}).get("content", ""))
-        return "".join(parts)
+                piece = event.get("message", {}).get("content", "")
+                if piece:
+                    yield piece
+                if event.get("done"):
+                    complete = True
+                    break
+        if not complete:
+            raise RuntimeError("Ollama stream ended prematurely")
+
+    async def warm(self):
+        # Load weights without sending conversation data or delaying microphone setup.
+        try:
+            r = await self.client.post("/api/generate", json={
+                "model": self.model, "prompt": "", "keep_alive": "10m"})
+            r.raise_for_status()
+        except Exception:
+            pass
 
     async def close(self):
         await self.client.aclose()

@@ -13,7 +13,9 @@ from .local import LocalSpeaker, OllamaModel, Tools
 
 class RobotSpeaker:
     """Wait for the robot's explicit speech_done event; no motors controlled."""
-    def __init__(self):
+    def __init__(self, stream=False):
+        self.stream = stream
+        self.part = 1
         self.pending: asyncio.Future | None = None
 
     async def speak(self, text):
@@ -23,7 +25,9 @@ class RobotSpeaker:
         finally:
             self.pending = None
 
-    def done(self):
+    def done(self, part=None):
+        if self.stream and (type(part) is not int or part != self.part):
+            return False
         if self.pending and not self.pending.done():
             self.pending.set_result(None)
             return True
@@ -39,7 +43,7 @@ async def robot_protocol(engine, speaker):
     while True:
         line = await asyncio.to_thread(sys.stdin.readline, 16385)
         if not line:
-            await engine.wait_idle()
+            await engine.interrupt()
             return
         if len(line) > 16384 or not line.endswith("\n"):
             engine.event("error", message="Input line too long or incomplete")
@@ -52,15 +56,17 @@ async def robot_protocol(engine, speaker):
             if kind == "utterance":
                 await engine.submit(event["text"])
             elif kind == "observe":
+                if type(event.get("present", True)) is not bool:
+                    raise ValueError("Expected boolean presence")
                 await engine.observe(Observation(
                     event["track"], event.get("role", "guest"),
-                    event.get("expression", "unknown")) if event.get("present", True)
+                    event.get("expression", "unknown"), event.get("position", "unknown")) if event.get("present", True)
                     else None)
             elif kind == "interrupt":
                 await engine.interrupt()
             elif kind == "speech_done":
-                if event.get("turn") == engine.turn:
-                    speaker.done()
+                if type(event.get("turn")) is int and event["turn"] == engine.turn:
+                    speaker.done(event.get("part"))
             elif kind == "status":
                 engine.event("status", state=engine.state)
             elif kind == "reset":
@@ -101,6 +107,9 @@ def parse_args():
     mode.add_argument("--voice", action="store_true")
     mode.add_argument("--robot-json", action="store_true")
     mode.add_argument("--enroll", action="store_true")
+    parser.add_argument("--vision-model", help="Installed local Ollama vision model for explicit scene questions")
+    parser.add_argument("--stream-speech", action="store_true", help="Robot acknowledges speech by turn and part")
+    parser.add_argument("--timings", action="store_true", help="Print accepted text to first speech event latency")
     parser.add_argument("--model", default="llama3.2:3b")
     parser.add_argument("--whisper", default="small.en")
     parser.add_argument("--camera", type=int, help="Enable webcam at this device index")
@@ -118,6 +127,10 @@ def parse_args():
     parser.add_argument("--no-tts", action="store_true")
     parser.add_argument("--profile", help="Opt-in saved preferences for a private text session")
     args = parser.parse_args()
+    if args.stream_speech and not args.robot_json:
+        parser.error("--stream-speech is for robot JSON mode. Laptop voice already streams.")
+    if args.vision_model and (args.camera is None or "cloud" in args.vision_model.lower()):
+        parser.error("--vision-model requires --camera and a local model")
     if args.push_to_talk and (not args.voice or args.headphones):
         parser.error("--push-to-talk requires --voice without --headphones")
     if args.profile and (args.voice or args.robot_json or args.camera is not None):
@@ -133,11 +146,13 @@ def parse_args():
 
 async def run(args):
     model = OllamaModel(args.model)
-    engine = None
+    engine = warmup = None
     tasks = []
     def emit(event):
         if args.robot_json:
             print(json.dumps(event, ensure_ascii=True), flush=True)
+        elif event["type"] == "latency" and args.timings:
+            print("First speech event:", event["first_speech_ms"], "ms", flush=True)
         elif event["type"] == "search":
             print("Searching:", event["query"], flush=True)
         elif event["type"] == "sources":
@@ -148,15 +163,19 @@ async def run(args):
             print("LENO:", event["text"], flush=True)
         elif event["type"] == "transcript":
             print("You:", event["text"], flush=True)
-        elif event["type"] in {"error", "presence", "microphone_ready"}:
+        elif event["type"] in {"error", "presence", "microphone_ready", "camera_ready"}:
             print(event, file=sys.stderr, flush=True)
     try:
         await model.start()
-        speaker = RobotSpeaker() if args.robot_json else (
+        if args.vision_model and not {args.vision_model, args.vision_model + ":latest"} & model.installed:
+            raise RuntimeError("Install your local vision model first: ollama pull " + args.vision_model)
+        warmup = asyncio.create_task(model.warm())
+        speaker = RobotSpeaker(args.stream_speech) if args.robot_json else (
             LocalSpeaker() if args.voice and not args.no_tts else SilentSpeaker())
         memory = ProfileMemory(Path.home() / ".leno" / "preferences.sqlite3") if args.profile else None
         engine = Engine(model, speaker, emit, tool=Tools(args.web),
-                        memory=memory, profile=args.profile, proactive=args.proactive)
+                        memory=memory, profile=args.profile, proactive=args.proactive,
+                        stream=args.voice or args.stream_speech, vision_model=args.vision_model)
         tasks.append(asyncio.create_task(ticks(engine)))
         if args.camera is not None:
             from .sensors import webcam
@@ -165,7 +184,7 @@ async def run(args):
         if not args.robot_json:
             print("Live search enabled. Public queries go to external services." if args.web
                   else "Live search off. Use --web for online information.", flush=True)
-        engine.event("ready", version="3.1-dev")
+        engine.event("ready", version="3.2-dev", stream=args.stream_speech)
         if args.robot_json:
             session = asyncio.create_task(robot_protocol(engine, speaker))
         elif args.voice:
@@ -181,6 +200,8 @@ async def run(args):
         for task in done:
             task.result()
     finally:
+        if warmup:
+            tasks.append(warmup)
         for task in tasks:
             task.cancel()
         if engine:
