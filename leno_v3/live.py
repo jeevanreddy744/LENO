@@ -67,6 +67,8 @@ def sources(groups, query):
     rows, extra, links, hosts, titles = [], [], set(), set(), set()
     keywords = set(re.findall(r"[a-z]{4,}", query.lower())) - {
         "latest", "news", "what", "with", "today", "recent", "current", "about", "this", "that"}
+    places = set(re.findall(r"\b(?:telangana|hyderabad|miryalaguda|nalgonda)\b", query.lower()))
+    politics = re.search(r"\b(?:politic\w*|assembly|legislature|elections?)\b", query, re.I)
     for i in range(8):
         for group in groups:
             if i >= len(group) or not isinstance(group[i], dict):
@@ -88,13 +90,29 @@ def sources(groups, query):
                 continue
             if keywords and not any(word in (title + " " + body).lower() for word in keywords):
                 continue
-            date = clean(item.get("date") or item.get("published"), 24)
+            content = (title + " " + body).casefold()
+            if places and not any(place in content for place in places):
+                continue
+            if politics and not re.search(
+                    r"\b(?:politic\w*|assembly|legislat\w*|election\w*|mla\w*|minister\w*|"
+                    r"congress|brs|bjp|cabinet|government|opposition|parliament\w*)\b", content):
+                continue
+            date = clean(item.get("date") or item.get("published"), 40)
+            if re.match(r"^\d{4}-\d{2}-\d{2}T", date):
+                date = date[:10]
             row = dict(title=title, url=url, publisher=host, date=date, summary=body)
             (extra if host in hosts else rows).append(row)
             hosts.add(host)
             titles.add(key)
             links.add(url)
-    return (rows + extra)[:5]
+    ranked = rows + extra
+    if politics:
+        def relevance(row):
+            title = row["title"].lower()
+            return (int(any(place in title for place in places)) +
+                    2 * bool(re.search(r"\b(?:politic\w*|assembly|legislat\w*|elections?|cabinet|congress|brs|bjp)\b", title)))
+        ranked.sort(key=relevance, reverse=True)
+    return ranked[:5]
 
 
 def search_provider(kind, query, period):

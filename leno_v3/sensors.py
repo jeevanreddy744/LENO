@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 import time
 from pathlib import Path
 
@@ -51,8 +52,31 @@ class Segmenter:
         return None
 
 
+def normalize_spoken_query(text):
+    """Limit recognizer corrections to specific, well-defined contexts."""
+    if re.search(r"\b(?:politic\w*|assembly|legislature|election\w*)\b", text, re.I):
+        text = re.sub(r"\b(?:tangana[- ]ley|telangan|telengana)\b", "Telangana", text, flags=re.I)
+        text = re.sub(r"\bTelangana state of assembly\b", "Telangana Assembly", text, flags=re.I)
+        text = re.sub(r"^(?:(?:can|could) you )?provide (?:water to|me with|information about) the (latest political trends in\s+)",
+                      r"\1", text, flags=re.I)
+    return text
+
+
+def mic_available(engine, headphones, recorded_turn):
+    return headphones or (engine.state == "idle" and recorded_turn == engine.turn)
+
+
+def decode_speech(whisper, sound):
+    import numpy as np
+    segments, _ = whisper.transcribe(
+        sound.astype(np.float32), language="en", beam_size=3, temperature=0.0,
+        vad_filter=True, condition_on_previous_text=False)
+    return " ".join(segment.text.strip() for segment in segments
+                    if segment.avg_logprob >= -1.0 and segment.no_speech_prob < .65).strip()
+
+
 async def microphone(engine, threshold=.018, headphones=False, device=None,
-                     model="small.en"):
+                     model="small.en", push_to_talk=False):
     import sounddevice as sd
     from faster_whisper import WhisperModel
     import numpy as np
@@ -73,11 +97,8 @@ async def microphone(engine, threshold=.018, headphones=False, device=None,
         if not loop.is_closed():
             loop.call_soon_threadsafe(accept, indata[:, 0].copy())
 
-    def decode(sound):
-        segments, _ = whisper.transcribe(
-            sound.astype(np.float32), language="en", beam_size=1,
-            vad_filter=True, condition_on_previous_text=False)
-        return " ".join(segment.text.strip() for segment in segments).strip()
+    if push_to_talk:
+        return await manual_microphone(engine, whisper, sd, device)
 
     decoding = False
 
@@ -88,14 +109,14 @@ async def microphone(engine, threshold=.018, headphones=False, device=None,
             decoding = True
             engine.input_busy = True
             try:
-                text = await asyncio.to_thread(decode, sound)
-                if text and (headphones or started_turn == engine.turn):
+                text = await asyncio.to_thread(decode_speech, whisper, sound)
+                if text and mic_available(engine, headphones, started_turn):
                     # A confirmed utterance interrupts an active answer.
                     engine.event("transcript", text=text)
                     if text.lower().strip(" .!?") in {"stop", "stop speaking", "wait"}:
                         await engine.interrupt()
                     else:
-                        await engine.submit(text)
+                        await engine.submit(normalize_spoken_query(text))
             except Exception as exc:
                 engine.event("error", message="Microphone transcription: " + str(exc)[:200])
             finally:
@@ -113,7 +134,7 @@ async def microphone(engine, threshold=.018, headphones=False, device=None,
                 if not headphones:
                     if engine.speaking:
                         tail_until = time.monotonic() + .35
-                    if engine.speaking or time.monotonic() < tail_until:
+                    if not mic_available(engine, headphones, engine.turn) or time.monotonic() < tail_until:
                         segmenter.reset()
                         engine.input_busy = decoding or not utterances.empty()
                         continue
@@ -126,6 +147,43 @@ async def microphone(engine, threshold=.018, headphones=False, device=None,
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+
+
+async def manual_microphone(engine, whisper, sd, device):
+    """Open the stream only during a user-initiated recording."""
+    import numpy as np
+    while True:
+        try:
+            command = await asyncio.to_thread(input, "Enter to record, /quit to exit > ")
+        except EOFError:
+            return
+        if command.strip() == "/quit":
+            return
+        engine.input_busy = True
+        try:
+            await engine.wait_idle()
+            blocks = []
+            def collect(indata, frames, timing, status):
+                if len(blocks) < 500:
+                    blocks.append(indata[:, 0].copy())
+            turn = engine.turn
+            with sd.InputStream(samplerate=16000, channels=1, dtype="float32",
+                                blocksize=480, device=device, callback=collect):
+                try:
+                    await asyncio.to_thread(input, "Speak now (up to 15 seconds). Enter to finish > ")
+                except EOFError:
+                    return
+            if not blocks:
+                continue
+            text = await asyncio.to_thread(decode_speech, whisper, np.concatenate(blocks))
+            if not text or not mic_available(engine, False, turn):
+                print("No clear speech captured. Try again.", flush=True)
+                continue
+            engine.event("transcript", text=text)
+            await engine.submit(normalize_spoken_query(text))
+            await engine.wait_idle()
+        finally:
+            engine.input_busy = False
 
 
 def normalize_face(cv2, gray_face):

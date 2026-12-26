@@ -27,8 +27,15 @@ mic and Windows speakers:
 Use a quiet room. Adjust `--threshold 0.012` if your speech is too quiet.
 Whisper downloads its model on first use. It is English-only by default.
 The microphone uses silence endpointing rather than a fixed eight-second
-recording. With open speakers, V3 gates microphone input during speech to reduce
-echo. **For barge-in, use headphones** and add `--headphones`; the assistant
+recording. With open speakers, V3 ignores new microphone input during search, generation
+and speech. Wait for the answer to finish before asking the next question.
+For noisy rooms use `python -m leno_v3 --voice --web --push-to-talk`. Press
+Enter to start, speak after the prompt, and press Enter again to finish.
+Only the first 15 seconds are used. Enter `/quit` at the recording prompt to exit.
+Whisper uses a wider beam and discards low-confidence segments, which can
+increase latency or miss quiet speech. The console shows the raw transcript
+and the final search query separately.
+ **For barge-in, use headphones** and add `--headphones`; the assistant
 interrupts after recognizing an utterance, not instantaneously at sound onset.
 A robot with acoustic echo cancellation can supply its own speech transcripts.
 Linux speech uses eSpeak NG (install from the system package manager);

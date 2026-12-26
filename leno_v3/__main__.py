@@ -111,11 +111,15 @@ def parse_args():
     parser.add_argument("--headphones", action="store_true",
                         help="Allow mic barge-in; requires acoustic isolation/echo cancellation")
     parser.add_argument("--threshold", type=float, default=.018)
+    parser.add_argument("--push-to-talk", action="store_true",
+                        help="Press Enter to start and finish one voice question")
     parser.add_argument("--mic", type=int)
     parser.add_argument("--web", action="store_true", help="Enable external web search")
     parser.add_argument("--no-tts", action="store_true")
     parser.add_argument("--profile", help="Opt-in saved preferences for a private text session")
     args = parser.parse_args()
+    if args.push_to_talk and (not args.voice or args.headphones):
+        parser.error("--push-to-talk requires --voice without --headphones")
     if args.profile and (args.voice or args.robot_json or args.camera is not None):
         parser.error("--profile is only supported in private text sessions")
     if args.expressions and args.camera is None:
@@ -167,7 +171,7 @@ async def run(args):
         elif args.voice:
             from .sensors import microphone
             session = asyncio.create_task(microphone(
-                engine, args.threshold, args.headphones, args.mic, args.whisper))
+                engine, args.threshold, args.headphones, args.mic, args.whisper, args.push_to_talk))
         else:
             session = asyncio.create_task(text_session(engine))
         tasks.append(session)

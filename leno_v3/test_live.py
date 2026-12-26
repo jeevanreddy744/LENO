@@ -123,3 +123,57 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
         await self.engine.interrupt()
         self.assertFalse(self.engine.history)
         self.assertFalse(self.tools.live.topic)
+
+
+class VoiceRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_misheard_assembly(self):
+        from .sensors import normalize_spoken_query
+        q = "I want to know the current political trends in the Tangana-Ley state of assembly."
+        self.assertIn("Telangana Assembly", normalize_spoken_query(q))
+        self.assertEqual(normalize_spoken_query("What is the water supply in Telangana?"),
+                         "What is the water supply in Telangana?")
+        q = "Can you provide water to the latest political trends in Telangana?"
+        self.assertEqual(normalize_spoken_query(q), "latest political trends in Telangana?")
+
+    async def test_speech_during_search(self):
+        from .sensors import mic_available
+        engine = Engine(FakeModel())
+        self.assertTrue(mic_available(engine, False, 0))
+        await engine.submit("News in Hyderabad")
+        self.assertFalse(mic_available(engine, False, engine.turn))
+        self.assertTrue(mic_available(engine, True, engine.turn))
+        await engine.wait_idle()
+        self.assertFalse(mic_available(engine, False, 0))
+        await engine.close()
+
+    async def test_require_region(self):
+        items = [dict(title="Tamil Nadu MLAs debate assembly pay", url="https://a.example"),
+                 dict(title="Telangana Assembly debates policy", url="https://b.example",
+                      date="2026-12-23T12:00:00+00:00")]
+        rows = sources([items], "latest political trends in Telangana")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["date"], "2026-12-23")
+
+    async def test_manual_mode(self):
+        import numpy as np
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from .sensors import manual_microphone
+        speaker = FakeModel()
+        engine = Engine(speaker)
+        sd = MagicMock()
+        def stream(**kwargs):
+            kwargs["callback"](np.ones((480, 1)), 480, None, None)
+            return MagicMock()
+        sd.InputStream.side_effect = stream
+        whisper = MagicMock()
+        whisper.transcribe.return_value = ([SimpleNamespace(text="Background", avg_logprob=-2,
+                                                             no_speech_prob=.85),
+                                            SimpleNamespace(text="Hi LENO", avg_logprob=-.3,
+                                                            no_speech_prob=.1)], None)
+        with patch("builtins.input", side_effect=["", "", "/quit"]):
+            await manual_microphone(engine, whisper, sd, None)
+        self.assertEqual(engine.history[0]["content"], "Hi LENO")
+        self.assertEqual(sd.InputStream.call_count, 1)
+        self.assertFalse(engine.input_busy)
+        await engine.close()
