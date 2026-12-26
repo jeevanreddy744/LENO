@@ -64,6 +64,29 @@ DeepFace may download weights and is more CPU-intensive. Only visible expression
 cues are passed to the model; they do not establish feelings or mental states.
 Expression analysis can be disabled while retaining face detection.
 
+## Live information
+
+Run `python -m leno_v3 --voice --web` from the V3 environment. Leave out
+`--voice` to test with typed questions. Internet access is optional for local chat.
+Use `python -m leno_v3.live` to test two public Hyderabad queries without Ollama.
+
+Try asking “What's happening in Hyderabad?”, then “Are there any major events
+going on?” and “I mean culture.” The console shows each search query, lookup
+status, retrieval time and source links. Say “Tell me more” to reuse recent
+evidence for up to 90 seconds. For a fresh lookup say “Search for Hyderabad
+cultural events this weekend.” Use `/reset` in text mode to clear the session.
+
+- Public searches use DDGS. Recent news uses news and web searches concurrently.
+  Search excerpts can be incomplete, inaccurate or out of date. Open the linked
+  sources before relying on schedules, dates or other consequential details.
+- Named-city weather uses [Open-Meteo](https://open-meteo.com/) geocoding and
+  forecasts with search fallback. Check the returned city for ambiguous names.
+- With `--web`, matching utterances and follow-up terms can be sent to outside
+  services. Sensitive-term filters are incomplete. Leave web off for private
+  conversations. Robot clients can consume `search` and `sources` events.
+- Timeouts, empty results and offline mode are reported explicitly. Provider
+  availability depends on your network. No API key is needed for personal testing.
+
 ## Architecture
 
 ```text
@@ -137,7 +160,7 @@ that tracked template and review history separately if privacy is a concern.
 
 ```
 python -m compileall -q leno_v3
-python -m unittest leno_v3.test_engine -v
+python -m unittest discover -s leno_v3 -t . -v
 python -m leno_v3.simulate
 ```
 

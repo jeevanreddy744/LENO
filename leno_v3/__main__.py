@@ -134,6 +134,12 @@ async def run(args):
     def emit(event):
         if args.robot_json:
             print(json.dumps(event, ensure_ascii=True), flush=True)
+        elif event["type"] == "search":
+            print("Searching:", event["query"], flush=True)
+        elif event["type"] == "sources":
+            print("Search:", event["status"], event["checked"], flush=True)
+            for i, item in enumerate(event["items"], 1):
+                print(f"[{i}] {item['title']} {item['date']}\n    {item['url']}", flush=True)
         elif event["type"] == "speech":
             print("LENO:", event["text"], flush=True)
         elif event["type"] == "transcript":
@@ -152,7 +158,10 @@ async def run(args):
             from .sensors import webcam
             tasks.append(asyncio.create_task(webcam(
                 engine, args.camera, args.boss_model, args.expressions, args.boss_threshold)))
-        engine.event("ready", version="3.0-dev")
+        if not args.robot_json:
+            print("Live search enabled. Public queries go to external services." if args.web
+                  else "Live search off. Use --web for online information.", flush=True)
+        engine.event("ready", version="3.1-dev")
         if args.robot_json:
             session = asyncio.create_task(robot_protocol(engine, speaker))
         elif args.voice:

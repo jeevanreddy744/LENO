@@ -12,6 +12,8 @@ import re
 import shutil
 import sys
 
+from .live import LiveSession
+
 
 class OllamaModel:
     def __init__(self, model: str = "llama3.2:3b", timeout: float = 90):
@@ -168,14 +170,21 @@ def calculate(text):
 
 class Tools:
     def __init__(self, web_enabled=False):
-        self.web_enabled = web_enabled
+        self.live = LiveSession(web_enabled)
 
-    async def __call__(self, message):
+    async def __call__(self, message, emit=lambda *args, **kwargs: None):
+        result = self.local(message)
+        if result is not None:
+            self.live.reset()
+            return result
+        return await self.live.lookup(message, emit)
+
+    def local(self, message):
         text = message.lower().strip().rstrip("?!")
-        if re.search(r"\b(?:send|share|call|message|text|delete|open|turn on|turn off|remind)\b", text):
+        if re.search(r"^(?:(?:can|could|would) you |please )?(?:send|share|call(?! me )|message|text|delete|open|turn on|turn off|remind)\b", text):
             return "External actions are not connected; nothing was executed."
-        if re.search(r"\b(?:what(?:'s| is) the time|what time is it|current time|"
-                     r"what day is it|what date is it|today's date|current date)\b", text):
+        if re.search(r"^(?:what(?:'s| is) the time|what time is it|current time|"
+                     r"what day is it|what date is it|today's date|current date)(?: now| today)?[.]*$", text):
             return dt.datetime.now().astimezone().isoformat(timespec="seconds")
         expression = re.sub(r"^(?:what is|what's|how much is|calculate|solve)\s+", "", text)
         expression = re.sub(r"\bmultiplied by\b|\btimes\b", "*", expression)
@@ -192,21 +201,4 @@ class Tools:
                 return "Calculator result: " + str(calculate(expression))
             except (ArithmeticError, SyntaxError, ValueError) as exc:
                 return "Calculator could not evaluate: " + str(exc)
-        if re.search(r"\b(?:latest|news|current|weather|chief minister|prime minister|"
-                     r"search the web|look up|stock price|election results)\b", text):
-            if not self.web_enabled:
-                return "Live web search is disabled. Do not guess current facts."
-            try:
-                return await asyncio.wait_for(asyncio.to_thread(self._search, message), 15)
-            except Exception:
-                return "Live search failed. Do not invent current information."
         return None
-
-    @staticmethod
-    def _search(query):
-        from ddgs import DDGS
-        results = DDGS(timeout=10).text(query[:300], max_results=5)
-        return ("Search snippets, not verified full articles: " +
-                json.dumps([{"title": r.get("title", ""), "summary": r.get("body", ""),
-                             "url": r.get("href", "")} for r in results],
-                           ensure_ascii=False)[:6000]) if results else "No results."

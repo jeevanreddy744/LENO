@@ -195,7 +195,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_web_disabled_by_default(self):
         result = await Tools()("Who is the Chief Minister of Telangana?")
-        self.assertIn("disabled", result)
+        self.assertEqual(result.status, "offline")
 
     async def test_time(self):
         result = await Tools()("What time is it?")

@@ -1,0 +1,125 @@
+"""Offline, deterministic regression tests for the live conversation layer."""
+import asyncio
+import unittest
+from unittest.mock import patch
+from .engine import Engine, Observation
+from .live import Evidence, retrieve, sources, weather
+from .local import Tools
+from .test_engine import FakeModel
+
+
+def sample(query):
+    return Evidence(query, [dict(title="Festival programme", publisher="example.org",
+                                 date="2026-12-24", url="https://example.org/calendar",
+                                 summary="Three public performances.")])
+
+
+class LiveTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.model = FakeModel()
+        self.tools = Tools(True)
+        self.events = []
+        self.engine = Engine(self.model, emit=self.events.append, tool=self.tools)
+        self.lookup = patch("leno_v3.live.retrieve", side_effect=sample).start()
+        self.addCleanup(patch.stopall)
+        self.addAsyncCleanup(self.engine.close)
+
+    async def say(self, text):
+        await self.engine.submit(text)
+        await self.engine.wait_idle()
+        return self.engine.history[-1]["content"]
+
+    async def test_hyderabad_followup(self):
+        await self.say("I want to know about the current affairs in Hyderabad.")
+        await self.say("Are there any major events going on?")
+        await self.say("I mean culture.")
+        self.assertEqual(self.lookup.call_args.args[0], "Hyderabad cultural events")
+        self.assertIn("Festival programme", self.model.messages[-1][-1]["content"])
+        self.assertTrue(any(e["type"] == "sources" and e["items"] for e in self.events))
+
+    async def test_followup_reuses_recent_evidence(self):
+        await self.say("Current political trends in Telangan assembly.")
+        await self.say("Oh, what is happening?")
+        await self.say("Yes.")
+        await self.say("Tell me more.")
+        self.assertIn("Telangana assembly", self.lookup.call_args.args[0])
+        self.assertEqual(self.lookup.call_count, 1)
+
+    async def test_identity_change_drops_topic(self):
+        await self.engine.observe(Observation("a"))
+        await self.say("Latest cricket scores")
+        await self.engine.observe(Observation("b"))
+        await self.say("Tell me more")
+        self.assertEqual(self.lookup.call_count, 1)
+        self.assertNotIn("Festival programme", str(self.model.messages[-1]))
+
+    async def test_reset_and_switch(self):
+        await self.say("News in Hyderabad")
+        await self.say("Explain triangles")
+        await self.say("More details")
+        self.assertEqual(self.lookup.call_count, 1)
+        await self.engine.reset()
+        self.assertFalse(self.tools.live.topic)
+
+    async def test_private(self):
+        await self.say("Search for my password today")
+        self.lookup.assert_not_called()
+        self.assertFalse(self.model.messages)
+
+    async def test_failure(self):
+        self.lookup.side_effect = TimeoutError()
+        self.assertIn("couldn't reach", await self.say("Latest elections news"))
+        self.assertFalse(self.model.messages)
+
+    async def test_headlines_on_refusal(self):
+        async def decline(messages):
+            return "I don't have real-time information."
+        self.model.answer = decline
+        self.assertIn("Festival programme", await self.say("news today"))
+
+    async def test_invalid_and_duplicate_urls(self):
+        good = sample("x").rows[0]
+        rows = sources([[dict(good, url="javascript:foo"), good, good,
+                         dict(good, url="https://elsewhere.example")]], "festival")
+        self.assertEqual(len(rows), 1)
+
+    async def test_one_provider_fails(self):
+        def provider(kind, query, period):
+            if kind == "news":
+                raise RuntimeError()
+            return sample(query).rows
+        with patch("leno_v3.live.search_provider", side_effect=provider):
+            evidence = await retrieve("festival news")
+        self.assertEqual(evidence.status, "ok")
+
+    async def test_weather_response(self):
+        import httpx
+        client = httpx.AsyncClient
+        def response(request):
+            if "geocoding" in request.url.host:
+                payload = {"results": [dict(name="Hyderabad", country="India",
+                                           latitude=17, longitude=78)]}
+            else:
+                payload = dict(current=dict(time="2026-12-26T12:45", temperature_2m=27,
+                                            wind_speed_10m=8),
+                               daily=dict(time=["2026-12-26", "2026-12-27"],
+                                          temperature_2m_min=[18, 19], temperature_2m_max=[28, 29],
+                                          precipitation_probability_max=[2, 4]))
+            return httpx.Response(200, json=payload)
+        with patch("httpx.AsyncClient", side_effect=lambda **kw: client(
+                transport=httpx.MockTransport(response), **kw)):
+            self.assertIn("27 degrees", await self.say("Weather in Hyderabad"))
+            self.assertIn("19 to 29", await self.say("Tomorrow?"))
+        self.lookup.assert_not_called()
+
+    async def test_interrupt(self):
+        started = asyncio.Event()
+        async def slow(query):
+            started.set()
+            await asyncio.Event().wait()
+        self.lookup.side_effect = slow
+        await self.engine.submit("Latest news")
+        await asyncio.wait_for(started.wait(), 1)
+        await self.engine.interrupt()
+        self.assertFalse(self.engine.history)
+        self.assertFalse(self.tools.live.topic)
