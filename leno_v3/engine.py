@@ -144,6 +144,7 @@ class Engine:
         self.turn = 0
         self.state = "idle"
         self.input_busy = False
+        self.camera_visible = True
         self._lock = asyncio.Lock()
 
     def event(self, kind: str, **payload) -> None:
@@ -232,7 +233,7 @@ class Engine:
                 if notice:
                     self._start(None, notice)
                     return
-            if (self.proactive and self._fresh() and not self.greeted
+            if (self.proactive and self.camera_visible and self._fresh() and not self.greeted
                     and self.state == "idle" and not self.input_busy
                     and now - self.present_since >= self.greet_delay
                     and now - self.last_greet >= self.greet_cooldown):

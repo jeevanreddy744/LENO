@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from .engine import Observation
-from .perception import Stability
+from .perception import Stability, GUEST_GAP
 
 
 class Segmenter:
@@ -118,6 +118,8 @@ async def microphone(engine, threshold=.018, headphones=False, device=None,
                         await engine.interrupt()
                     else:
                         await engine.submit(normalize_spoken_query(text))
+                elif not text and session == engine.session_id:
+                    engine.event("error", message="Audio captured but no clear speech recognized.")
             except Exception as exc:
                 engine.event("error", message="Microphone transcription: " + str(exc)[:200])
             finally:
@@ -129,7 +131,9 @@ async def microphone(engine, threshold=.018, headphones=False, device=None,
     try:
         with sd.InputStream(samplerate=16000, channels=1, dtype="float32",
                             blocksize=480, device=device, callback=callback):
-            engine.event("microphone_ready", headphones=headphones)
+            engine.event("microphone_ready", headphones=headphones, threshold=threshold)
+            peak, listened = 0.0, 0.0
+            warned = False
             while True:
                 block = await blocks.get()
                 if not headphones:
@@ -139,6 +143,15 @@ async def microphone(engine, threshold=.018, headphones=False, device=None,
                         segmenter.reset()
                         engine.input_busy = decoding or not utterances.empty()
                         continue
+                if not warned:
+                    peak = max(peak, float(np.sqrt(np.mean(np.square(block)))))
+                    listened += len(block) / 16000
+                    if listened >= 10:
+                        if peak < threshold and peak < .002:
+                            engine.event("error", message=(
+                                "No audio crossed the speech threshold. Check the selected microphone "
+                                "or try --push-to-talk."), peak_rms=round(peak, 5))
+                        warned = True
                 if not segmenter.parts:
                     recording_session = engine.session_id
                 if recording_session != engine.session_id:
@@ -236,6 +249,11 @@ class Camera:
         self.ambiguous = False
         self.expression_error = False
 
+    def track_expired(self):
+        if self.last_role == "guest":
+            return self.captured - self.last_detection >= GUEST_GAP
+        return self.misses >= 3
+
     def sample(self):
         cv2 = self.cv2
         ok, frame = self.cap.read()
@@ -243,7 +261,9 @@ class Camera:
         self.jpeg = None
         self.ambiguous = False
         if not ok:
-            self.last_box = None
+            self.misses += 1
+            if self.last_box is not None and self.track_expired():
+                self.last_box = None
             return None
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         faces = self.detector.detectMultiScale(
@@ -256,9 +276,12 @@ class Camera:
                 self.jpeg = buf.tobytes()
         if len(faces) != 1:
             self.misses += 1
-            if self.ambiguous or self.misses >= 3:
+            if self.ambiguous or (self.last_box is not None and self.track_expired()):
                 self.last_box = None
             return None
+        if self.last_box is not None and self.track_expired():
+            self.last_box = None
+        self.last_detection = self.captured
         self.misses = 0
         x, y, w, h = map(int, faces[0])
         crop = gray[y:y+h, x:x+w]

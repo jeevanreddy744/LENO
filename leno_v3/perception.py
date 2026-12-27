@@ -37,22 +37,37 @@ class Frame:
         return base64.b64encode(self.jpeg).decode("ascii")
 
 
+GUEST_GAP = 2.0
+
+
 class Stability:
     """Require repeated observations and immediately separate different visitors."""
     def __init__(self):
         self.active = self.candidate = None
         self.count = self.misses = 0
+        self.last_seen = 0.0
 
     async def feed(self, engine, observation, ambiguous=False):
-        if observation is None:
+        engine.camera_visible = observation is not None and not ambiguous
+        if observation is None or ambiguous:
             self.misses += 1
             self.count, self.candidate = 0, None
-            if ambiguous or self.misses >= 3:
+            # A few missed frames are common during head turns. Do not
+            # refresh presence on a miss or extend the owner grace period.
+            guest = self.active and self.active[1] == "guest"
+            expired = (engine.clock() - self.last_seen >= GUEST_GAP
+                       if guest else self.misses >= 3)
+            if ambiguous or expired:
                 if self.active is not None:
                     await engine.observe(None)
                 self.active = None
             return
+        self.last_seen = engine.clock()
         key = (observation.track, observation.role)
+        if self.active == key and engine.observation == observation:
+            self.misses = 0
+            await engine.observe(observation)
+            return
         if self.active is not None and key != self.active:
             await engine.observe(None)
             self.active = None

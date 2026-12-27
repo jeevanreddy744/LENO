@@ -248,3 +248,17 @@ chat history but can appear in console transcripts and be heard nearby.
 Reset, loss of an established visitor, visitor changes and shutdown clear
 the timers. Alerts can be delayed or interrupted. Use a dedicated alarm
 for anything critical.
+
+### Intermittent camera and microphone input
+
+An established guest can leave the detector's view for less than two seconds
+and return at the same position without restarting the conversation. LENO
+pauses automatic greetings during missing frames. A group or different track
+clears the previous visitor. Owner tracking keeps the shorter three-miss
+limit. A different person taking the same spot during a brief gap can still
+be confused with the previous guest. Use reset between visitors.
+
+If the microphone is nearly silent during the first ten seconds of listening,
+LENO prints the peak input level. A separate message reports audio that
+produced no clear transcript. Use `--push-to-talk` to bypass the volume gate.
+For conversation without automatic greetings, omit `--proactive`.

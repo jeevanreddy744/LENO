@@ -106,7 +106,8 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
         camera.detector = Mock()
         face = [(50, 60, 100, 100)]
         camera.detector.detectMultiScale.side_effect = [face, [], face, [], [], [], face]
-        samples = [camera.sample() for _ in range(7)]
+        with patch("leno_v3.sensors.time.monotonic", side_effect=[0, .2, .4, .6, 1, 2.5, 2.7]):
+            samples = [camera.sample() for _ in range(7)]
         self.assertEqual(samples[0], samples[2])
         self.assertNotEqual(samples[0].track, samples[6].track)
         self.assertEqual(samples[0].position, "left")
