@@ -26,6 +26,36 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
         await self.engine.wait_idle()
         return next(e["text"] for e in self.events if e["type"] == "speech")
 
+    async def test_addressed_arithmetic_stays_local(self):
+        with patch.object(self.engine.tool.live, "lookup", return_value=None) as lookup:
+            for question, answer in [
+                ("Hey LENO, what is 47 times 24?", "1128"),
+                ("Leno, could you please calculate 2.5 plus 0.25.", "2.75"),
+                ("Please, what’s 8 squared?", "64"),
+                ("What is 12 times 3.", "36"),
+            ]:
+                with self.subTest(question=question):
+                    self.assertEqual(await self.ask(question), answer)
+            lookup.assert_not_called()
+            self.assertFalse(self.model.messages)
+
+    async def test_addressed_clock_and_action(self):
+        with patch.object(self.engine.tool.live, "lookup", return_value=None) as lookup:
+            self.assertRegex(await self.ask("Hey, Leno! What time is it?"),
+                             r"\d\d:\d\d [AP]M")
+            self.assertIn("nothing was executed", await self.ask(
+                "Leno, please send the latest update to Dad"))
+            lookup.assert_not_called()
+            self.assertFalse(self.model.messages)
+
+    async def test_unrelated_questions_keep_original_words(self):
+        with patch.object(self.engine.tool.live, "lookup", return_value=None) as lookup:
+            for question in ("Leno, explain why 8 squared is 64.",
+                             "Lenovo news today", "What time is it in Tokyo?"):
+                await self.ask(question)
+                self.assertEqual(lookup.call_args.args[0], question)
+                self.assertEqual(self.model.messages[-1][-1]["content"], question)
+
     async def test_reminder_waits_for_idle(self):
         await self.ask("Please remind me in two minutes to check the oven.")
         self.assertFalse(self.engine.history)

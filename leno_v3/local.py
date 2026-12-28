@@ -199,8 +199,13 @@ class Tools:
         return await self.live.lookup(message, emit)
 
     def local(self, message):
-        text = message.lower().strip().rstrip("?!")
-        if re.search(r"^(?:(?:can|could|would) you |please )?(?:send|share|call(?! me )|message|text|delete|open|turn on|turn off|remind)\b", text):
+        # Normalize only for local routing. Keep the original transcript for
+        # conversational turns and live queries, including names and punctuation.
+        text = message.lower().replace("’", "'").strip().rstrip(".?!").strip()
+        text = re.sub(r"^(?:(?:hey|hi|hello)[, ]+)?leno[,.!?:\s]+", "", text)
+        text = re.sub(r"^please[, ]+", "", text)
+        text = re.sub(r"^(?:can|could|would) you[, ]+(?:please[, ]+)?", "", text)
+        if re.search(r"^(?:send|share|call(?! me )|message|text|delete|open|turn on|turn off|remind)\b", text):
             return "External actions are not connected; nothing was executed."
         if re.search(r"^(?:what(?:'s| is) the time|what time is it|current time|"
                      r"what day is it|what date is it|today's date|current date)(?: now| today)?[.]*$", text):
