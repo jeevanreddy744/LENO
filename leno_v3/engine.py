@@ -173,9 +173,11 @@ class Engine:
         self.task = None
         self._set_state("idle")
 
-    async def interrupt(self) -> None:
+    async def interrupt(self, *, expected_turn: int | None = None) -> None:
         async with self._lock:
-            await self._cancel()
+            # Speech recognition may finish after another reply has started.
+            if expected_turn is None or expected_turn == self.turn:
+                await self._cancel()
 
     def _clear_session(self) -> None:
         self.name = None

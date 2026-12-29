@@ -177,3 +177,73 @@ class VoiceRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sd.InputStream.call_count, 1)
         self.assertFalse(engine.input_busy)
         await engine.close()
+
+    async def replay_interrupt(self, words, *, advance=False):
+        """Feed synthetic PCM and a fixed transcript into the real mic loop."""
+        import sys
+        import threading
+        import numpy as np
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from .sensors import microphone
+        from .test_engine import FakeSpeaker
+
+        heard = asyncio.Event()
+        speaker = FakeSpeaker()
+        engine = Engine(FakeModel(), speaker,
+                        emit=lambda e: heard.set() if e["type"] == "transcript" else None)
+        self.addAsyncCleanup(engine.close)
+        await engine.submit("Tell me a story")
+        await asyncio.wait_for(speaker.started.wait(), 1)
+        sd, whisper = MagicMock(), MagicMock()
+        def stream(**kwargs):
+            for amplitude in [0.2] * 12 + [0] * 22:
+                block = np.full((480, 1), amplitude, dtype=np.float32)
+                kwargs["callback"](block, 480, None, None)
+            return MagicMock()
+        sd.InputStream.side_effect = stream
+        result = SimpleNamespace(text=words, avg_logprob=-.1, no_speech_prob=.05)
+        decoding, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        def decode(*args, **kwargs):
+            loop.call_soon_threadsafe(decoding.set)
+            release.wait(3)
+            return [result], None
+        whisper.WhisperModel.return_value.transcribe.side_effect = decode
+        with patch.dict(sys.modules, sounddevice=sd, faster_whisper=whisper):
+            worker = asyncio.create_task(microphone(engine, headphones=True))
+            try:
+                await asyncio.wait_for(decoding.wait(), 2)
+                if advance:
+                    speaker.started.clear()
+                    await engine.submit("A newer request")
+                    await asyncio.wait_for(speaker.started.wait(), 1)
+                speaker.started.clear()
+                release.set()
+                await asyncio.wait_for(heard.wait(), 2)
+                async with asyncio.timeout(2):
+                    while engine.input_busy:
+                        await asyncio.sleep(.001)
+            finally:
+                release.set()
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+        return engine
+
+    async def test_addressed_stop_does_not_start_another_reply(self):
+        engine = await self.replay_interrupt("Hey, LENO! Please stop talking.")
+        self.assertEqual(engine.turn, 1)
+        self.assertEqual(engine.state, "idle")
+        self.assertFalse(engine.history)
+
+    async def test_delayed_stop_cannot_cancel_newer_speech(self):
+        engine = await self.replay_interrupt("Stop.", advance=True)
+        self.assertEqual(engine.turn, 2)
+        self.assertTrue(engine.speaking)
+
+    async def test_stop_inside_question_is_not_an_interrupt_command(self):
+        engine = await self.replay_interrupt("Leno, how can I stop talking so fast?")
+        self.assertEqual(engine.turn, 2)
+        await asyncio.wait_for(engine.speaker.started.wait(), 1)
+        self.assertEqual(engine.model.messages[-1][-1]["content"],
+                         "Leno, how can I stop talking so fast?")

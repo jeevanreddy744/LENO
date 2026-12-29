@@ -36,7 +36,10 @@ Whisper uses a wider beam and discards low-confidence segments, which can
 increase latency or miss quiet speech. The console shows the raw transcript
 and the final search query separately.
  **For barge-in, use headphones** and add `--headphones`; the assistant
-interrupts after recognizing an utterance, not instantaneously at sound onset.
+interrupts after recognizing an utterance. Say “Hey LENO, please stop talking”
+or “Wait” to interrupt without starting another answer. A delayed stop applies
+only to the turn active when you started speaking. Longer questions like
+“How can I stop talking so fast?” still receive a reply.
 A robot with acoustic echo cancellation can supply its own speech transcripts.
 Linux speech uses eSpeak NG (install from the system package manager);
 Windows uses the built-in System.Speech. Use `--no-tts` to troubleshoot.

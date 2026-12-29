@@ -67,6 +67,14 @@ def mic_available(engine, headphones, recorded_turn):
     return headphones or (engine.state == "idle" and recorded_turn == engine.turn)
 
 
+def stop_request(text):
+    """Only standalone playback commands. Leave longer requests intact."""
+    words = re.sub(r"[,.!?:\s]+", " ", text.casefold()).strip()
+    return bool(re.fullmatch(
+        r"(?:(?:hey |hi )?leno )?(?:(?:can|could|would) you )?(?:please )?"
+        r"(?:stop(?: speaking| talking)?|wait)(?: please)?", words))
+
+
 def decode_speech(whisper, sound, fast=False):
     import numpy as np
     segments, _ = whisper.transcribe(
@@ -114,8 +122,8 @@ async def microphone(engine, threshold=.018, headphones=False, device=None,
                 if text and session == engine.session_id and mic_available(engine, headphones, started_turn):
                     # A confirmed utterance interrupts an active answer.
                     engine.event("transcript", text=text)
-                    if text.lower().strip(" .!?") in {"stop", "stop speaking", "wait"}:
-                        await engine.interrupt()
+                    if stop_request(text):
+                        await engine.interrupt(expected_turn=started_turn)
                     else:
                         await engine.submit(normalize_spoken_query(text))
                 elif not text and session == engine.session_id:
@@ -152,8 +160,9 @@ async def microphone(engine, threshold=.018, headphones=False, device=None,
                                 "No audio crossed the speech threshold. Check the selected microphone "
                                 "or try --push-to-talk."), peak_rms=round(peak, 5))
                         warned = True
-                if not segmenter.parts:
+                if not segmenter.parts and not segmenter.streak:
                     recording_session = engine.session_id
+                    recording_turn = engine.turn
                 if recording_session != engine.session_id:
                     segmenter.reset()
                     continue
@@ -162,7 +171,7 @@ async def microphone(engine, threshold=.018, headphones=False, device=None,
                 if sound is not None:
                     if utterances.full():
                         utterances.get_nowait()
-                    utterances.put_nowait((sound, engine.turn, recording_session))
+                    utterances.put_nowait((sound, recording_turn, recording_session))
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
