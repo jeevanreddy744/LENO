@@ -92,6 +92,56 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
             evidence = await retrieve("festival news")
         self.assertEqual(evidence.status, "ok")
 
+    async def test_weather_keeps_day_when_asking_for_city(self):
+        with patch("leno_v3.live.weather", side_effect=lambda city, day: sample(city)) as forecast:
+            self.assertIn("Which city", await self.say("What's the weather tomorrow?"))
+            forecast.assert_not_called()
+            await self.say("New Delhi.")
+            forecast.assert_awaited_once_with("New Delhi", True)
+            await self.say("What about Hyderabad?")
+            forecast.assert_awaited_with("Hyderabad", True)
+            await self.say("And today?")
+            forecast.assert_awaited_with("Hyderabad", False)
+        self.lookup.assert_not_called()
+
+    async def test_weather_day_before_city_and_override(self):
+        with patch("leno_v3.live.weather", side_effect=lambda city, day: sample(city)) as forecast:
+            await self.say("Weather tomorrow in Hyderabad")
+            forecast.assert_awaited_once_with("Hyderabad", True)
+            await self.say("What about Mumbai today?")
+            forecast.assert_awaited_with("Mumbai", False)
+            await self.say("And tomorrow?")
+            forecast.assert_awaited_with("Mumbai", True)
+        self.lookup.assert_not_called()
+
+    async def test_city_reply_can_override_pending_day(self):
+        with patch("leno_v3.live.weather", side_effect=lambda city, day: sample(city)) as forecast:
+            await self.say("Weather tomorrow")
+            await self.say("Hyderabad today")
+            forecast.assert_awaited_once_with("Hyderabad", False)
+            await self.say("Latest news today")
+            self.lookup.assert_called_once_with("Latest news today")
+
+    async def test_weather_pending_day_can_change_or_cancel(self):
+        with patch("leno_v3.live.weather") as forecast:
+            await self.say("Weather")
+            self.assertIn("Which city", await self.say("And tomorrow?"))
+            await self.say("Never mind.")
+            await self.say("Hyderabad")
+            forecast.assert_not_called()
+            self.lookup.assert_not_called()
+
+    async def test_pending_weather_respects_privacy_and_reset(self):
+        with patch("leno_v3.live.weather") as forecast:
+            await self.say("Weather tomorrow")
+            await self.say("My location")
+            self.assertFalse(self.tools.live.topic)
+            await self.say("Weather tomorrow")
+            await self.engine.reset()
+            await self.say("Mumbai")
+            forecast.assert_not_called()
+            self.lookup.assert_not_called()
+
     async def test_weather_response(self):
         import httpx
         client = httpx.AsyncClient

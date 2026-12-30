@@ -188,6 +188,16 @@ async def weather(city, tomorrow):
                     direct=answer)
 
 
+def weather_query(place, default_day=""):
+    """Keep the day separate from the geocoder's city, including spoken corrections."""
+    place = re.sub(r"^(?:in|for)\s+", "", place.strip(), flags=re.I)
+    day = re.search(r"\b(today|tomorrow)$", place, re.I)
+    if day:
+        default_day = day[1].lower()
+        place = place[:day.start()].strip()
+    return " ".join(part for part in ("weather", place, default_day) if part)
+
+
 class LiveSession:
     def __init__(self, enabled):
         self.enabled = enabled
@@ -205,9 +215,16 @@ class LiveSession:
         if re.search(r"\b(?:no web|do not search|don't search|without searching|offline only)\b", phrase, re.I):
             self.reset()
             return Evidence("", [], "offline")
-        if self.topic == "weather" and re.fullmatch(r"[a-zA-Z-]+(?: [a-zA-Z-]+){0,2}", phrase) and not LIVE.search(phrase):
-            phrase = "weather in " + phrase
-            follow = refine = False
+        pending = self.topic in {"weather", "weather today", "weather tomorrow"}
+        day_match = re.search(r"\b(today|tomorrow)$", self.topic, re.I)
+        day = day_match[1].lower() if day_match else ""
+        if pending and re.fullmatch(r"cancel|never ?mind|no thanks|stop", phrase, re.I):
+            self.reset()
+            return Evidence("", [], "cancelled", direct="Okay, cancelled.")
+        if pending and not follow and not refine:
+            city = re.sub(r"\s+(today|tomorrow)$", "", phrase, flags=re.I)
+            if not LIVE.search(city) and re.fullmatch(r"[a-zA-Z-]+(?: [a-zA-Z-]+){0,2}", city):
+                phrase = weather_query(phrase, day)
         if not (follow or refine or LIVE.search(phrase)):
             self.reset()
             return None
@@ -220,16 +237,21 @@ class LiveSession:
             if re.search(r"events|developments|updates", phrase, re.I):
                 query = self.topic + " " + ("events" if "event" in phrase.lower() else "latest developments")
             elif re.search(r"today|tomorrow|tonight|weekend", phrase, re.I):
-                query = re.sub(r"\b(today|tomorrow|tonight|this weekend)\b", "", self.topic, flags=re.I) + " " + phrase
+                base = re.sub(r"\b(today|tomorrow|tonight|this weekend)\b", "",
+                              self.topic, flags=re.I)
+                query = base + " " + re.sub(r"^and ", "", phrase, flags=re.I)
             else:
                 query = self.topic
         elif refine:
             focus = refine[1]
             if focus.lower() == "culture":
                 focus = "cultural events"
-            if re.search(r"\bweather\b", self.topic, re.I) and (not LIVE.search(focus) or focus.lower() in {"today", "tomorrow"}):
-                query = (re.sub(r"\b(today|tomorrow)\b", "", self.topic, flags=re.I) + " " + focus
-                         if focus.lower() in {"today", "tomorrow"} else "weather " + focus)
+            if (re.search(r"\bweather\b", self.topic, re.I)
+                    and not LIVE.search(re.sub(r"\b(today|tomorrow)$", "", focus, flags=re.I))):
+                if focus.lower() in {"today", "tomorrow"}:
+                    query = re.sub(r"\b(today|tomorrow)\b", "", self.topic, flags=re.I) + " " + focus
+                else:
+                    query = weather_query(focus, day)
             elif LIVE.search(focus) and not re.search(r"events|news|updates", focus, re.I):
                 query = focus
             else:
@@ -243,8 +265,13 @@ class LiveSession:
         query = re.sub(r"\bnews in (.+?) events\b", r"\1 events", query, flags=re.I)
         query = re.sub(r"\bevents cultural events\b", "cultural events", query, flags=re.I)
         query = " ".join(query.split())[:230]
-        if query.lower() in {"weather", "weather today", "weather tomorrow", "weather here", "what is the weather", "what's the weather"}:
-            self.topic, self.last = "weather", None
+        early_day = re.fullmatch(r"weather (today|tomorrow) (?:in|for) (.+)", query, re.I)
+        if early_day:
+            query = weather_query(early_day[2], early_day[1].lower())
+        missing_city = re.fullmatch(r"(?:what(?:'s| is) )?weather(?: here)?(?: (today|tomorrow))?", query, re.I)
+        if missing_city:
+            self.topic = weather_query("", (missing_city[1] or "").lower())
+            self.last = None
             return Evidence(query, [], "location", direct="Which city should I check?")
         if not query:
             return Evidence("", [], "empty")
