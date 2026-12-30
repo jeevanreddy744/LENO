@@ -118,3 +118,17 @@ class RobotTests(unittest.IsolatedAsyncioTestCase):
         with patch("sys.stdin", io.StringIO("\n".join(lines)+"\n")):
             await robot_protocol(self.engine, RobotSpeaker())
         self.assertEqual([e["type"] for e in self.events], ["error"]*3+["status"])
+
+
+class ProtocolRecovery(unittest.IsolatedAsyncioTestCase):
+    async def test_reject_invalid_events_and_continue(self):
+        from unittest.mock import Mock
+        engine = Mock(state="idle")
+        bad = ['{"type":"status","type":"shutdown"}', '[' * 1400 + ']' * 1400]
+        bad.extend(json.dumps({"type":"utterance","text":x}) for x in (42, "  ", "\ud800"))
+        data = bad + ['{"type":"status"}', '{"type":"shutdown"}']
+        with patch("sys.stdin", io.StringIO("\n".join(data)+"\n")):
+            await robot_protocol(engine, RobotSpeaker())
+        self.assertEqual([call.args[0] for call in engine.event.call_args_list],
+                         ["error"] * len(bad) + ["status"])
+        engine.submit.assert_not_called()

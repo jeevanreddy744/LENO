@@ -38,6 +38,15 @@ class RobotSpeaker:
             self.pending.cancel()
 
 
+def unique_fields(pairs):
+    event = {}
+    for key, value in pairs:
+        if key in event:
+            raise ValueError("Duplicate event field")
+        event[key] = value
+    return event
+
+
 async def robot_protocol(engine, speaker, camera=False):
     """Trusted local parent process only. One JSON request per line."""
     while True:
@@ -49,12 +58,16 @@ async def robot_protocol(engine, speaker, camera=False):
             engine.event("error", message="Input line too long or incomplete")
             return
         try:
-            event = json.loads(line)
+            event = json.loads(line, object_pairs_hook=unique_fields)
             if not isinstance(event, dict):
                 raise ValueError("Expected JSON object")
             kind = event.get("type")
             if kind == "utterance":
-                await engine.submit(event["text"])
+                text = event["text"]
+                if not isinstance(text, str) or not text.strip():
+                    raise ValueError("Expected non-empty utterance")
+                text.encode("utf-8")
+                await engine.submit(text)
             elif kind == "observe":
                 if camera:
                     raise ValueError("Local camera is the active observation source")
@@ -81,7 +94,7 @@ async def robot_protocol(engine, speaker, camera=False):
                 return
             else:
                 raise ValueError("Unknown event type")
-        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        except (KeyError, TypeError, ValueError, AttributeError, RecursionError) as exc:
             engine.event("error", message="Invalid robot event: " + str(exc)[:200])
 
 
