@@ -238,7 +238,8 @@ parts for that turn. Ignore stale acknowledgements.
 | What is 47 times 24? | Returns 1128 without generating text |
 | What time is it? | Uses the computer's clock |
 | Repeat that | Replays the last completed conversational reply |
-| Set a timer for five minutes | Starts a numbered timer |
+| Set a five-minute timer | Starts a numbered timer |
+| Set a timer for one minute and 15 seconds | Starts a 75-second timer |
 | Remind me in 10 minutes to check the oven | Announces a reminder when idle |
 | List timers | Reads remaining times |
 | Cancel timer 1 | Removes that entry |
@@ -246,7 +247,8 @@ parts for that turn. Ignore stale acknowledgements.
 
 The program still checks Ollama at startup. These commands bypass generation
 and web search. Up to ten entries can run for one second to 24 hours. Use
-digits or number words from one to twenty. Reminder details stay out of
+digits or number words from one to twenty. For timers and reminders, combine
+units from largest to smallest, using each unit once. Reminder details stay out of
 chat history but can appear in console transcripts and be heard nearby.
 Reset, loss of an established visitor, visitor changes and shutdown clear
 the timers. Alerts can be delayed or interrupted. Use a dedicated alarm

@@ -56,6 +56,60 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(lookup.call_args.args[0], question)
                 self.assertEqual(self.model.messages[-1][-1]["content"], question)
 
+    async def test_duration_first_timers_are_local(self):
+        with patch.object(self.engine.tool.live, "lookup", return_value=None) as lookup:
+            for key, command in enumerate((
+                "Set a five-minute timer.",
+                "Leno, start a 5 minute timer!",
+                "Hey, Leno! Could you please set a five-minute timer?",
+            ), 1):
+                with self.subTest(command=command):
+                    self.assertEqual(await self.ask(command), f"Timer {key} set for 5 minutes.")
+                    self.assertEqual(self.engine.timers.entries[key], (self.now + 300, ""))
+            lookup.assert_not_called()
+            self.assertFalse(self.model.messages)
+
+    async def test_compound_timer_fires_once(self):
+        reply = await self.ask("Set a timer for one minute and 15 seconds")
+        self.assertIn("1 minute and 15 seconds", reply)
+        self.now += 74
+        await self.engine.tick()
+        self.assertEqual(self.engine.turn, 1)
+        self.now += 1
+        await self.engine.tick()
+        await self.engine.wait_idle()
+        await self.engine.tick()
+        self.assertEqual(self.engine.turn, 2)
+        self.assertEqual(self.events[-3]["text"], "Timer 1 is up.")
+
+    async def test_compound_reminder_order_and_privacy(self):
+        with patch.object(self.engine.tool.live, "lookup", return_value=None) as lookup:
+            for key, command in enumerate((
+                "Remind me in an hour and 30 minutes to check the news",
+                "Remind me to check the news in 1 hour 30 minutes",
+            ), 1):
+                self.assertIn("set for", await self.ask(command))
+                self.assertEqual(self.engine.timers.entries[key], (self.now + 5400, "check the news"))
+            lookup.assert_not_called()
+            self.assertFalse(self.engine.history)
+            self.assertFalse(self.model.messages)
+
+    async def test_invalid_timer_does_not_reach_model(self):
+        for command in ("Start a 25-hour timer", "Set a zero-minute timer",
+                        "Set a timer for 24 hours and 1 second",
+                        "Start a timer for five minutes and five minutes",
+                        "Set a timer for 1 minute and -5 seconds"):
+            with self.subTest(command=command):
+                self.assertIn("Nothing scheduled", await self.ask(command))
+        self.assertFalse(self.engine.timers.entries)
+        self.assertFalse(self.model.messages)
+
+    async def test_timer_question_is_still_conversation(self):
+        question = "How does a five-minute timer work?"
+        await self.ask(question)
+        self.assertFalse(self.engine.timers.entries)
+        self.assertEqual(self.model.messages[-1][-1]["content"], question)
+
     async def test_reminder_waits_for_idle(self):
         await self.ask("Please remind me in two minutes to check the oven.")
         self.assertFalse(self.engine.history)
