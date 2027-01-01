@@ -64,7 +64,9 @@ class Stability:
             return
         self.last_seen = engine.clock()
         key = (observation.track, observation.role)
-        if self.active == key and engine.observation == observation:
+        # Stability applies to identity. A changed expression or position
+        # on the same confirmed track should replace the old cue immediately.
+        if self.active == key and engine.observation is not None:
             self.misses = 0
             await engine.observe(observation)
             return

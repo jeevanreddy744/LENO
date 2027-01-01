@@ -1,4 +1,7 @@
 """Replay intermittent detections with an injected clock."""
+import asyncio
+import json
+from unittest.mock import Mock, patch
 import unittest
 
 from .engine import Engine, Observation
@@ -64,3 +67,74 @@ class PresenceReplay(unittest.IsolatedAsyncioTestCase):
         await self.frames(None, 2)
         await self.filter.feed(self.engine, None, ambiguous=True)
         self.assertIsNone(self.engine.observation)
+
+    def last_context(self):
+        prompt = self.engine.model.messages[-1][0]["content"]
+        return json.loads(prompt.split("\nBackground data: ", 1)[1])
+
+    async def test_missing_face_hides_owner_and_expression_without_reset(self):
+        owner = Observation("1", "owner", "happy")
+        await self.frames(owner, 3)
+        session = self.engine.session_id
+        await self.frames(None, 1)
+        await self.engine.submit("Hi")
+        await self.engine.wait_idle()
+        self.assertEqual(self.last_context()["person"], "unverified")
+        self.assertEqual(self.last_context()["visible_expression_hint"], "unknown")
+        self.assertEqual(self.engine.session_id, session)
+        await self.frames(owner, 1)
+        await self.engine.submit("Hello")
+        await self.engine.wait_idle()
+        self.assertEqual(self.last_context()["person"], "owner")
+
+    async def test_changed_hint_on_guest_return(self):
+        await self.frames(Observation("1", expression="happy"), 3)
+        await self.frames(None, 2)
+        await self.frames(Observation("1", expression="neutral"), 1)
+        await self.engine.submit("Hello")
+        await self.engine.wait_idle()
+        self.assertEqual(self.last_context()["visible_expression_hint"], "neutral")
+
+    async def test_face_lost_during_lookup(self):
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def lookup(text):
+            started.set()
+            await resume.wait()
+
+        self.engine.tool = lookup
+        await self.frames(Observation("1", expression="happy"), 3)
+        await self.engine.submit("Explain the forecast")
+        await asyncio.wait_for(started.wait(), 1)
+        await self.filter.feed(self.engine, None)
+        resume.set()
+        await self.engine.wait_idle()
+        self.assertEqual(self.last_context()["visible_expression_hint"], "unknown")
+
+    def test_camera_does_not_replay_hint_after_miss(self):
+        import numpy as np
+        from .sensors import Camera
+
+        camera = Camera.__new__(Camera)
+        camera.cv2 = Mock()
+        camera.cv2.cvtColor.return_value = np.zeros((320, 640))
+        camera.cap = Mock()
+        camera.cap.read.return_value = True, np.zeros((320, 640, 3))
+        camera.frame_enabled = False
+        camera.expressions = True
+        camera.recognizer = camera.last_box = None
+        camera.track = 0
+        camera.deepface = Mock()
+        camera.deepface.analyze.return_value = {
+            "dominant_emotion": "happy", "emotion": {"happy": 90}}
+        camera.detector = Mock()
+        face = [(50, 60, 100, 100)]
+        camera.detector.detectMultiScale.side_effect = [face, [], face]
+        with patch("leno_v3.sensors.time.monotonic", return_value=10):
+            original = camera.sample()
+            self.assertEqual(original.expression, "happy")
+            self.assertIsNone(camera.sample())
+            returned = camera.sample()
+        self.assertEqual(returned.track, original.track)
+        self.assertEqual(returned.expression, "unknown")
+        camera.deepface.analyze.assert_called_once()

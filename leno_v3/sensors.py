@@ -270,6 +270,7 @@ class Camera:
         self.jpeg = None
         self.ambiguous = False
         if not ok:
+            self.last_expression = "unknown"
             self.misses += 1
             if self.last_box is not None and self.track_expired():
                 self.last_box = None
@@ -284,6 +285,7 @@ class Camera:
             if encoded:
                 self.jpeg = buf.tobytes()
         if len(faces) != 1:
+            self.last_expression = "unknown"
             self.misses += 1
             if self.ambiguous or (self.last_box is not None and self.track_expired()):
                 self.last_box = None
@@ -355,6 +357,7 @@ async def webcam(engine, index, model_path, expressions, threshold):
                 engine.event("error", message="Expression model unavailable. Continuing with presence only.")
                 camera.expression_error = False
             if time.monotonic() - camera.captured > 1.5:
+                camera.last_expression = "unknown"
                 observation = None
             await stable.feed(engine, observation, camera.ambiguous)
             if engine.frame is not None:

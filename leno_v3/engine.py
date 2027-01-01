@@ -299,12 +299,8 @@ class Engine:
                     await self._say(direct)
                     self.event("speech_end")
                     return
-            observation = self.observation if self._fresh() else None
-            role = observation.role if observation else "unverified"
-            context = {"person": role, "guest_name": self.name,
-                       "visible_expression_hint":
-                       observation.expression if observation else "unknown"}
             profile = self._profile_key()
+            context = {}
             if self.memory and profile:
                 context["preferences"] = self.memory.notes(profile)
             if text is None:
@@ -330,7 +326,11 @@ class Engine:
                 result = None
                 self.event("sources", query=evidence.query, checked=evidence.checked,
                            status=evidence.status, items=evidence.rows)
-            context["tool_result"] = result
+            # Recheck visibility after slow lookups. A session can outlast a face detection.
+            observation = self.observation if self.camera_visible and self._fresh() else None
+            role = observation.role if observation else "unverified"
+            context.update(person=role, guest_name=self.name, tool_result=result,
+                           visible_expression_hint=observation.expression if observation else "unknown")
             if observation is None:
                 guidance = "No visual input. Never mention faces, appearance or recognition. Avoid the title Boss."
             elif role == "owner":
